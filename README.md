@@ -85,7 +85,7 @@ CONTAINS {userId:ts09ab1234}"""
 results = index.query(QUERY)
 print(results)
 ```
-For syntax details and practical examples, refer to the [VQL Documentation](docs/VQL_DOCUMENTATION.md).
+For syntax details and practical examples, refer to the [VQL Documentation](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/VQL_DOCUMENTATION.md).
 
 ## Upload Documents
 
@@ -187,22 +187,22 @@ client.health()
 
 | Operation | Purpose | Guide |
 |---|---|---|
-| Add documents | Upload files or add text content | [Document Management](docs/document-management.md) |
-| Update / refresh | Reprocess existing documents | [Document Management](docs/document-management.md) |
-| Insert documents | Insert documents at a controlled position, where supported | [Document Management](docs/document-management.md) |
-| Search | Retrieve relevant document chunks | [Search and Retrieval](docs/search-and-retrieval.md) |
-| Delete | Remove indexed documents | [Document Management](docs/document-management.md) |
+| Add documents | Upload files or add text content | [Document Management](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/document-management.md) |
+| Update / refresh | Reprocess existing documents | [Document Management](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/document-management.md) |
+| Insert documents | Insert documents at a controlled position, where supported | [Document Management](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/document-management.md) |
+| Search | Retrieve relevant document chunks | [Search and Retrieval](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/search-and-retrieval.md) |
+| Delete | Remove indexed documents | [Document Management](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/document-management.md) |
 
 ## Documentation
 
-- [Getting Started](docs/getting-started.md)
-- [Configuration and Optional Dependencies](docs/configuration.md)
-- [Document Management](docs/document-management.md)
-- [Search and Retrieval](docs/search-and-retrieval.md)
-- [VQL Documentation](docs/VQL_DOCUMENTATION.md)
-- [Document Processing and OCR](docs/document-processing.md)
-- [Advanced Ingestion](docs/advanced-ingestion.md)
-- [Troubleshooting](docs/troubleshooting.md)
+- [Getting Started](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/getting-started.md)
+- [Configuration and Optional Dependencies](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/configuration.md)
+- [Document Management](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/document-management.md)
+- [Search and Retrieval](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/search-and-retrieval.md)
+- [VQL Documentation](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/VQL_DOCUMENTATION.md)
+- [Document Processing and OCR](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/document-processing.md)
+- [Advanced Ingestion](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/advanced-ingestion.md)
+- [Troubleshooting](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/troubleshooting.md)
 
 For platform documentation, visit the [WaveflowDB Documentation](https://www.agentanalytics.ai/docs/waveflow-db).
 
