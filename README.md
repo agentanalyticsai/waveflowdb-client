@@ -71,7 +71,6 @@ print(result.get("failed_documents"))
 print(result.get("incomplete_documents"))
 ```
 
-- Install the `extract` extra for PDF and other supported office files.
 - Check that both failure lists are empty. A file upload returns a run summary; `success` appears only if the run failed or had nothing to do. Text uploads return the server reply; check `reply.docs.conflicts` for name conflicts.
 - `add` skips identical content and reports a conflict for changed content under the same name. Use `update` to replace it; the old version stays searchable until the new one completes. `insert` appends only.
 - Delete whole documents with `index.delete(ids=["faq.pdf"])`; `faq` also works, but part names such as `faq_part1.txt` do not. `release` discards an unfinished, idle upload.
