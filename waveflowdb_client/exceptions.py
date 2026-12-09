@@ -2,7 +2,9 @@
 exceptions.py — VectorLake SDK exception hierarchy.
 
 """
-from __future__ import annotations 
+
+
+from __future__ import annotations
 
 class VectorLakeError(Exception):
     """Base class for all SDK errors."""
@@ -13,6 +15,10 @@ class VectorLakeError(Exception):
             "error": self.__class__.__name__,
             "message": str(self),
         }
+
+
+class UploadCancelled(VectorLakeError):
+    """Raised when the caller's optional ``client.cancel_check`` asks an upload to stop."""
 
 
 # ── Configuration ─────────────────────────────────────────────────────────────
@@ -33,10 +39,11 @@ class InvalidSearchTypeError(ValidationError):
 
     Valid values
     ────────────
-    "flat"        — semantic search across ALL documents; hybrid_filter is
-                    still applied as a scoring signal but does not restrict scope.
-    "flat_filter" — semantic search ONLY over documents that pass the
-                    hybrid_filter.  Narrows candidates before ranking.
+    "flat"        — the keyword filter and a semantic search over ALL documents
+                    run side by side and are merged: in both first, then filter
+                    matches only, then semantic matches only.
+    "flat_filter" — the keyword filter selects the documents; semantic search
+                    runs ONLY on those and ranks them.
 
     hybrid_filter (bool) is ALWAYS required alongside search_type.
     """
@@ -97,8 +104,8 @@ class APIError(VectorLakeError):
 class ThrottleError(APIError):
     """HTTP 429 — server is rate-limiting the client."""
 
-    def __init__(self, retry_after: int | None = None):
-        super().__init__("Request throttled (HTTP 429)", status_code=429)
+    def __init__(self, retry_after: int | None = None, message: str | None = None):
+        super().__init__(message or "Request throttled (HTTP 429)", status_code=429)
         self.retry_after = retry_after
 
 
@@ -116,3 +123,22 @@ class DocumentNotFoundError(ValidationError):
             "Verify the filename and try again."
         )
         self.filename = filename
+
+
+# Tag the node puts at the start of its message when it refuses an unfiltered FROM scan of a table that is too large.
+SCAN_TOO_LARGE_TAG = "[SCAN_TOO_LARGE]"
+
+
+class ScanTooLargeError(RuntimeError):
+    """The node refused ``SELECT FROM <table>`` without a CONTAINS filter because the table is too large to read in one
+    call (``count``, ``rows``, ``scan_all`` and ``sql`` all raise it). Add a CONTAINS filter to narrow the rows, then
+    count, sum or fetch those. A ``RuntimeError``, so code that catches ``RuntimeError`` keeps working.
+
+    ``chunks`` and ``limit`` are read from the node's message when it carries them (``None`` otherwise)."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        import re as _re
+        m = _re.search(r"about ([\d,]+) chunks, more than the ([\d,]+)", message or "")
+        self.chunks = int(m.group(1).replace(",", "")) if m else None
+        self.limit = int(m.group(2).replace(",", "")) if m else None

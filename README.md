@@ -1,217 +1,137 @@
 <div align="center">
 
-## WaveflowDB Client
+# WaveflowDB Client
 
-A Python client library for [WaveflowDB](https://db.agentanalytics.ai/)
+The official Python SDK for [WaveflowDB](https://db.agentanalytics.ai/)
 
-[![PyPI](https://badge.fury.io/py/waveflowdb-client.svg?cache=1)](https://pypi.org/project/waveflowdb-client/)
-[![API Docs](https://img.shields.io/badge/Docs-OpenAPI%203.0-success)](https://www.agentanalytics.ai/docs/waveflow-db)
-[![License](https://img.shields.io/badge/license-MIT-blue)]()
+[![PyPI](https://img.shields.io/pypi/v/waveflowdb-client)](https://pypi.org/project/waveflowdb-client/)
+[![Docs](https://img.shields.io/badge/docs-GitHub-success)](https://github.com/agentanalyticsai/waveflowdb-client/tree/main/docs)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/LICENSE)
 
 </div>
 
-## Key Features
+Upload documents and search them by meaning, keyword, or both. You can also count rows and run SQL on tabular data.
 
-- **Semantic search:** Retrieve relevant content using natural-language queries.
-- **VQL:** Perform targeted retrieval with structured filtering.
-- **Document management:** Add, update/refresh, insert, and delete documents.
-- **Document ingestion:** Support for multiple file formats and optional OCR integrations.
-- **Reliable ingestion:** Batch processing, resumable uploads, and change detection.
+## Install
 
-## How to Use WaveflowDB
+Install the SDK with Python 3.9 or later.
 
-1. Create a namespace in the [WaveflowDB UI](https://db.agentanalytics.ai/) and configure your API credentials.
-2. Upload your documents using the client. Chunking and embedding generation are handled internally.
-3. Run a search query to retrieve relevant data chunks from your uploaded documents.
-
-## Installation
 ```bash
 pip install waveflowdb-client
-
-# Optional: Install additional document processing support
-pip install waveflowdb-client[documents]
 ```
-## Setup Before You Begin
 
-Before using the WaveflowDB Client, complete the following steps:
+| Extra | Adds |
+|---|---|
+| `aws`, `gcp`, `azure` | Dependencies for the respective cloud OCR providers |
 
-1. **Access WaveflowDB:** Visit the [WaveflowDB UI](https://db.agentanalytics.ai/).
-2. **Generate an API key:** Create your API credentials.
-3. **Create a namespace:** Set up a namespace to store your documents and embeddings.
-
-For detailed instructions, refer to the [WaveflowDB Setup Guide](https://www.agentanalytics.ai/docs/waveflow-db).
-
-**Note:** Keep your API key, registered email address, and namespace name ready before running the Quick Start example.
+For example, install `pip install "waveflowdb-client[extract,sql]"`. Local OCR also requires the Tesseract program, installed separately. In 1.1.0, `cloud_ocr_provider` is ignored and local extraction is used instead.
 
 ## Quick start
+
+Create an API key and a namespace named `sdk_examples` in the [WaveflowDB UI](https://db.agentanalytics.ai/). A namespace is a named collection of documents; `vl.Index(...)` selects it, but does not create it.
+
+Put your key in a `.env` file in the folder where you run your script, and keep that file out of version control.
+
+```dotenv
+VECTOR_LAKE_API_KEY=your-api-key
+```
+
+Add a document and search it by meaning.
+
 ```python
 from waveflowdb_client import VectorLake
 
-# Initialize the client with your API key and email
-client = VectorLake(
-    api_key="your-api-key",  # Generate your API key from the UI
-    user_id="your-email-address",
-    host="https://waveflow-analytics.com",
-    vector_lake_path="./upload"  # Local folder containing your files
-)
+vl = VectorLake()  # reads VECTOR_LAKE_API_KEY from .env
+index = vl.Index("sdk_examples")
 
-# Connect to an existing namespace created in the UI
-index = client.Index("test_namespace")
-
-# Upload files from the configured folder
-index.add(files=["faq.txt", "policy.txt"])
-
-# Search for relevant information
-results = index.query("refund policy", top_k=5)
-print(results)
+result = index.add(documents=["Refunds are available within 30 days."], ids=["refunds.txt"])
+print(result)
+result = index.query("How long do I have to ask for a refund?", top_k=3)
+print(result)
 ```
 
-## Search and Retrieval
-### Basic Search 
-Search your uploaded documents using a natural-language query. WaveflowDB returns relevant data chunks based on your query.
-```python
-results = index.query("refund policy", top_k=5)
-print(results)
-```
+## Upgrading from 1.0.x
 
-### Advanced Search: VQL - Vector Query Language
-Use VQL when you need more control over your search, such as applying metadata filters or constructing more complex queries.
+- `user_id` is optional: the server identifies you from your API key.
+- `index.delete()` takes whole document names (`"faq.pdf"` or `"faq"`); part names like `"faq_part1.txt"` are rejected.
+- File and column names are stored in lower case with spaces as `_` (`CUSTOMER NAME` becomes `customer_name`).
+
+## Upload files
+
+Put files in an `upload` folder and add them to your namespace.
 
 ```python
-QUERY = """SELECT TOP 5
-WHERE QUERY IS "refund policy complaints"
-CONTAINS {userId:ts09ab1234}"""
+from waveflowdb_client import VectorLake
 
-results = index.query(QUERY)
-print(results)
-```
-For syntax details and practical examples, refer to the [VQL Documentation](docs/VQL_DOCUMENTATION.md).
-
-## Upload Documents
-
-Place your documents in the folder configured by vector_lake_path when initializing the client.
-
-### Upload Specific Documents
-```python
-# Upload only the selected files
-index.add(files=["faq.pdf", "policy.docx"])
+vl = VectorLake(vector_lake_path="upload")
+index = vl.Index("sdk_examples")
+result = index.add(files=["faq.pdf", "sales.csv"])
+print(result)
+print(result.get("failed_documents"))
+print(result.get("incomplete_documents"))
 ```
 
-### Upload All Documents
-```python
-# Upload all supported files from vector_lake_path
-index.add()
-```
-Chunking and embedding generation are handled internally.
+- Install the `extract` extra for PDF and other supported office files.
+- Check that both failure lists are empty. A file upload returns a run summary; `success` appears only if the run failed or had nothing to do. Text uploads return the server reply; check `reply.docs.conflicts` for name conflicts.
+- `add` skips identical content and reports a conflict for changed content under the same name. Use `update` to replace it; the old version stays searchable until the new one completes. `insert` appends only.
+- Delete whole documents with `index.delete(ids=["faq.pdf"])`; `faq` also works, but part names such as `faq_part1.txt` do not. `release` discards an unfinished, idle upload.
 
-### Upload Text Content Directly
-You can add text to your namespace without creating or uploading a document file. Paste the text content into the documents list and provide a unique document ID in the ids list.
-```python
-# Add text content directly to the namespace
-index.add(
-    documents=[
-        "Employees are entitled to 12 days of paid sick leave per year."
-    ],
-    ids=["hr_sick_leave_policy.txt"]
-)
-```
-- documents: The text content you want to store and search.
+## Search
 
-- ids: A unique identifier for each text entry. Use a descriptive name, such as hr_sick_leave_policy.txt.
-
-For multiple text entries, provide a corresponding ID for each entry. Ensure both lists contain the same number of items.
-
-## Upload Documents with OCR
-OCR can help extract text from documents that require optical character recognition.
-
-Install the optional dependencies for your chosen processing method:
-
-```bash
-# Local document processing and OCR support
-pip install "waveflowdb-client[documents]"
-
-# Cloud OCR provider integrations
-pip install "waveflowdb-client[cloud-ocr]"
-```
-Enable OCR when initializing the client:
-```python
-client = VectorLake(
-    api_key="your-api-key",
-    user_id="your-email-address",
-    host="https://waveflow-analytics.com",
-    vector_lake_path="./upload",
-    enable_ocr=True, 
-)
-
-index = client.Index("test_namespace")
-
-# Upload documents using the configured OCR processing
-index.add(files=["faq.pdf", "policy.docx"])
-```
-Cloud OCR may also require provider-specific credentials and configuration. See the setup documentation for details.
-
-## Delete Documents
-
-Use `index.get()` to list documents in the current namespace and identify their chunk IDs. Documents are split into chunks with IDs in the format `{file_name}_part{chunk_number}`.
+Search by meaning, keyword, or a combination of both.
 
 ```python
-# List documents in the current namespace
-index.get()
+from waveflowdb_client import VectorLake
 
-# Delete specific chunks of faq.pdf
-index.delete(ids=["faq_part1", "faq_part2"])
+vl = VectorLake()
+index = vl.Index("sdk_examples")
+print(index.query("refund policy"))
+print(index.keyword_search("refund"))
+print(index.query("refund policy", filter=True, filters=["billing"]))
 ```
 
-To delete an entire document, provide the IDs of all its chunks.
+`keyword_search` adds the required braces for you. See [search and retrieval](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/search-and-retrieval.md) and [VQL](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/VQL_DOCUMENTATION.md) for more options.
 
+## Exact rows and SQL
 
-## Index Management and Health
-
-Use these methods to inspect documents, view namespace details, list available namespaces, and check server health.
+Count or analyse matching rows from CSV, XLSX and JSON files.
 
 ```python
-# List documents in the current namespace
-index.get()
+from waveflowdb_client import VectorLake
 
-# View statistics and metadata for the current namespace
-index.describe_index_stats()
-
-# List all namespaces available to your account
-client.list_indexes()
-
-# Check server health
-client.health()
+vl = VectorLake()
+index = vl.Index("sdk_examples")
+print(index.count("SELECT FROM sales CONTAINS {status:shipped}"))
+print(index.sql("SELECT COUNT(*) FROM t", vql="SELECT FROM sales"))
 ```
 
-## Core Operations
+- Install `pip install "waveflowdb-client[sql]"` for SQL. These methods read tabular rows, not plain text documents or memories.
+- Column names are cleaned on upload: `CUSTOMER NAME` becomes `customer_name`. Use the cleaned name in SQL and filters; inspect names with `index.typed_columns(file="sales")`.
+- File names are stored in lower case with spaces replaced by underscores. Use the stored name without its extension in `FROM`.
 
-| Operation | Purpose | Guide |
-|---|---|---|
-| Add documents | Upload files or add text content | [Document Management](docs/document-management.md) |
-| Update / refresh | Reprocess existing documents | [Document Management](docs/document-management.md) |
-| Insert documents | Insert documents at a controlled position, where supported | [Document Management](docs/document-management.md) |
-| Search | Retrieve relevant document chunks | [Search and Retrieval](docs/search-and-retrieval.md) |
-| Delete | Remove indexed documents | [Document Management](docs/document-management.md) |
+## More guides
 
-## Documentation
+Use these guides for the full set of options and runnable examples.
 
-- [Getting Started](docs/getting-started.md)
-- [Configuration and Optional Dependencies](docs/configuration.md)
-- [Document Management](docs/document-management.md)
-- [Search and Retrieval](docs/search-and-retrieval.md)
-- [VQL Documentation](docs/VQL_DOCUMENTATION.md)
-- [Document Processing and OCR](docs/document-processing.md)
-- [Advanced Ingestion](docs/advanced-ingestion.md)
-- [Troubleshooting](docs/troubleshooting.md)
+| Guide | What it covers |
+|---|---|
+| [Examples](https://github.com/agentanalyticsai/waveflowdb-client/tree/main/examples) | Runnable scripts for each feature |
+| [Getting started](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/getting-started.md) | Your first upload and search |
+| [Configuration](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/configuration.md) | Settings and environment variables |
+| [Document management](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/document-management.md) | Add, update, insert and delete |
+| [Advanced ingestion](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/advanced-ingestion.md) | Batching, streaming and resume |
+| [Search and retrieval](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/search-and-retrieval.md) | Search options |
+| [VQL](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/VQL_DOCUMENTATION.md) | Queries and filters |
+| [VQL and SQL analytics](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/vql-and-sql.md) | Exact rows, counts and SQL |
+| [Document processing and OCR](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/document-processing.md) | File formats and OCR |
+| [Long-term memory](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/memory.md) | Save and recall notes |
+| [API reference](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/api-reference.md) | Classes and methods |
+| [Troubleshooting](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/docs/troubleshooting.md) | Errors and common fixes |
 
-For platform documentation, visit the [WaveflowDB Documentation](https://www.agentanalytics.ai/docs/waveflow-db).
+Most methods return an error dictionary such as `{"success": False, "error": "ValidationError", "message": "..."}` instead of raising. Requests have a `request_id` to help support find them.
 
-## Support & Feedback
-
-For platform access, visit the [WaveflowDB UI](https://db.agentanalytics.ai/).
-
-If you encounter any issues or have suggestions, feel free to [open an issue](https://github.com/agentanalytics-ai/waveflowdb-client/issues) on GitHub.
+For help, visit the [platform documentation](https://www.agentanalytics.ai/docs/waveflow-db) or open a [GitHub issue](https://github.com/agentanalyticsai/waveflowdb-client/issues).
 
 ## License
 
-Copyright © DIBR Tech Private Limited. Licensed under the MIT License.
+MIT. Copyright (c) 2026 agentanalytics.ai. See [LICENSE](https://github.com/agentanalyticsai/waveflowdb-client/blob/main/LICENSE).

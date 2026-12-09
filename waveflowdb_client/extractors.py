@@ -3,7 +3,7 @@ extractors.py — Production-grade text extraction with OCR support.
 VectorLake SDK v2.2.0 compatible.
 
 Recommended stack:
-- pymupdf (fitz) for PDFs — fast, reliable, handles both text and images
+- pypdfium2 for PDFs — page text, page rendering for OCR, embedded images
 - python-docx for Word documents
 - python-pptx for PowerPoint decks — used by PPTXExtractor to pull slide
   text, tables, and speaker notes (embedded images are OCR'd like DOCX)
@@ -23,7 +23,7 @@ you're extracting outside of the normal upload pipeline (see README:
 "Using Extractors Directly").
 """
 
-from __future__ import annotations 
+from __future__ import annotations
 
 import csv
 import io
@@ -35,9 +35,11 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 try:
-    import pdfspine.fitz as fitz # PyMuPDF alt
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as pdfium_raw
 except ImportError:
-    fitz = None
+    pdfium = None
+    pdfium_raw = None
 
 try:
     from docx import Document as DocxDocument
@@ -222,14 +224,14 @@ class BaseExtractor(ABC):
 
 class PDFExtractor(BaseExtractor):
     """
-    Production PDF extraction using PyMuPDF.
+    PDF extraction with pypdfium2 (PDFium, Apache-2.0 / BSD).
 
     Strategy
     --------
     1. Extract native text from each page.
     2. Pages with fewer than *min_text_threshold* chars are treated as scanned;
-       the entire page is rasterised and OCR'd.
-    3. Embedded images on text-heavy pages are extracted and OCR'd separately.
+       the page is rendered at *ocr_dpi* and OCR'd.
+    3. Embedded images on every page are extracted and OCR'd separately.
     4. OCR spans are wrapped in IMAGE_EXTRACT markers for provenance tracking.
     """
 
@@ -245,77 +247,94 @@ class PDFExtractor(BaseExtractor):
         self.min_text_threshold  = min_text_threshold
 
     def extract(self, file_path: Path) -> ExtractedContent:
-        if not fitz:
-            raise ImportError("PyMuPDF not installed. Run: pip install pymupdf")
+        if not pdfium:
+            raise ImportError("pypdfium2 not installed. Run: pip install pypdfium2")
 
-        doc          = fitz.open(str(file_path))
-        text_parts   = []
-        images_text  = []
+        doc           = pdfium.PdfDocument(str(file_path))
+        text_parts    = []
+        images_text   = []
         scanned_pages = []
-        source_name  = file_path.name
+        source_name   = file_path.name
+        try:
+            page_count = len(doc)
+            for page_num in range(page_count):
+                page = doc[page_num]
+                try:
+                    page_text = _pdf_page_text(page)
 
-        for page_num, page in enumerate(doc):
-            page_text = page.get_text()
+                    if len(page_text.strip()) < self.min_text_threshold:
+                        # Scanned page — render and OCR
+                        scanned_pages.append(page_num + 1)
+                        if self.enable_ocr:
+                            ocr_text = self._ocr_page(page)
+                            if ocr_text:
+                                marker = _make_marker(
+                                    source      = source_name,
+                                    page        = page_num + 1,
+                                    image_index = 0,
+                                    method      = "full_page_ocr",
+                                )
+                                images_text.append(
+                                    f"{marker}\n{ocr_text}\n{_MARKER_CLOSE}"
+                                )
+                            elif page_text.strip():
+                                text_parts.append(page_text)    # OCR gave nothing: keep the little text the page has
+                        elif page_text.strip():
+                            text_parts.append(page_text)        # OCR off: a short page keeps its own text
+                    else:
+                        text_parts.append(page_text)
 
-            if len(page_text.strip()) < self.min_text_threshold:
-                # Scanned page — rasterise and OCR
-                scanned_pages.append(page_num + 1)
-                if self.enable_ocr:
-                    ocr_text = self._ocr_page(page)
-                    if ocr_text:
-                        marker = _make_marker(
-                            source      = source_name,
-                            page        = page_num + 1,
-                            image_index = 0,
-                            method      = "full_page_ocr",
-                        )
-                        images_text.append(
-                            f"{marker}\n{ocr_text}\n{_MARKER_CLOSE}"
-                        )
-            else:
-                text_parts.append(page_text)
-
-            # Extract and OCR embedded images on every page
-            if self.enable_ocr:
-                for img_text in self._extract_page_images(page, page_num + 1, source_name):
-                    images_text.append(img_text)
-
-        doc.close()
+                    # Extract and OCR embedded images on every page
+                    if self.enable_ocr:
+                        for img_text in self._extract_page_images(page, page_num + 1, source_name):
+                            images_text.append(img_text)
+                finally:
+                    page.close()
+        finally:
+            doc.close()
 
         return ExtractedContent(
             text        = "\n".join(text_parts),
             images_text = images_text,
             metadata    = {
-                "page_count":    len(doc) if not doc.is_closed else "closed",
+                "page_count":    page_count,
                 "scanned_pages": scanned_pages,
                 "has_images":    len(images_text) > 0,
             },
         )
 
-    def _ocr_page(self, page: "fitz.Page") -> str:
+    def _ocr_page(self, page) -> str:
         if not Image or not pytesseract:
             return ""
         try:
-            pix       = page.get_pixmap(dpi=self.ocr_dpi)
-            img_bytes = pix.tobytes("png")
-            img       = Image.open(io.BytesIO(img_bytes))
+            bitmap = page.render(scale=self.ocr_dpi / 72)
+            try:
+                img = bitmap.to_pil().copy()   # to_pil() shares the bitmap's buffer, which close() frees
+            finally:
+                bitmap.close()
             return self._ocr_image(img)
         except Exception as exc:
             logger.warning("Failed to OCR page: %s", exc)
             return ""
 
-    def _extract_page_images(
-        self, page: "fitz.Page", page_num: int, source_name: str
-    ) -> List[str]:
+    def _extract_page_images(self, page, page_num: int, source_name: str) -> List[str]:
         if not Image or not pytesseract:
             return []
         results = []
-        for img_index, img_info in enumerate(page.get_images(full=True), 1):
+        try:
+            objects = list(page.get_objects(filter=[pdfium_raw.FPDF_PAGEOBJ_IMAGE]))
+        except Exception as exc:
+            logger.warning("Failed to list images on page %d: %s", page_num, exc)
+            return []
+        for img_index, obj in enumerate(objects, 1):
             try:
-                xref       = img_info[0]
-                base_image = page.parent.extract_image(xref)
-                img        = Image.open(io.BytesIO(base_image["image"]))
-                text       = self._ocr_image(img)
+                bitmap = obj.get_bitmap(render=False)
+                try:
+                    img = bitmap.to_pil().copy()   # to_pil() shares the bitmap's buffer, which close() frees
+                finally:
+                    bitmap.warn_on_close = False   # safe: img is a copy, nothing reads the PDFium buffer after this
+                    bitmap.close()
+                text = self._ocr_image(img)
                 if text:
                     marker = _make_marker(
                         source      = source_name,
@@ -330,6 +349,15 @@ class PDFExtractor(BaseExtractor):
                     img_index, page_num, exc,
                 )
         return results
+
+
+def _pdf_page_text(page) -> str:
+    """Native text of one pypdfium2 page ("" when it has none)."""
+    textpage = page.get_textpage()
+    try:
+        return textpage.get_text_range() or ""
+    finally:
+        textpage.close()
 
 
 # ── DOCX extractor ────────────────────────────────────────────────────────────
@@ -495,7 +523,7 @@ class ImageFileExtractor(BaseExtractor):
         images_text = [f"{marker}\n{text}\n{_MARKER_CLOSE}"] if text else []
 
         return ExtractedContent(
-            text        = text,
+            text        = "",              # the OCR text lives only in the marked block, so it is uploaded once
             images_text = images_text,
             metadata    = {
                 "filename": file_path.name,

@@ -13,3 +13,7 @@ build/
 *.egg-info/
 *.egg
 .eggs/
+
+# Folders the SDK creates where scripts run (source files, split parts, checkpoints, logs)
+upload/
+logs/

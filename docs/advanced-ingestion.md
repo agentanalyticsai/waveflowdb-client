@@ -1,142 +1,87 @@
-# Advanced Ingestion
+# Advanced ingestion
 
-WaveflowDB ingestion can support batch processing, checkpoint-based recovery, failure auditing, and document reprocessing.
+Use these options for large uploads and recovery. Set your key in `.env` and create the namespace as shown in [getting started](getting-started.md).
+```python
+from waveflowdb_client import VectorLake
 
-## Processing Modes
+vl = VectorLake(vector_lake_path="upload", on_incomplete="keep")
+index = vl.Index("sdk_examples")
+result = index.add(files=["faq.txt"], processing_mode="streaming", resume=True)
+print(result)
+# {"failed_documents": [], "incomplete_documents": [], ...}
+```
+## Sequential and streaming
 
-### Sequential Processing
-
-Processes document extraction and chunk uploads in sequence. Depending on the implementation, it may support:
-
-- **Checkpoint recovery:** Resume interrupted operations.
-- **Change detection:** Detect unchanged files using MD5 checksums or sidecar files.
-- **Extraction optimization:** Skip extraction for unchanged documents.
-- **Document refresh:** Reprocess changed files and remove stale chunks when supported.
-- **Manual batch selection:** Specify batch boundaries when supported and resume is not used.
-
-Use sequential processing when execution order and recovery are important.
-
-### Streaming Processing
-
-Overlaps document extraction with batch uploads, allowing subsequent files to be prepared while the current minibatch uploads. It is useful for large collections and OCR-intensive workloads.
-
-Depending on the implementation, streaming may support smaller minibatches, streaming-specific checkpoints, and recovery from interrupted operations. Manual batch boundaries may not be available.
-
-Check supported configuration options before combining processing modes.
-
-## Checkpoints and Resume
-
-Checkpoints track ingestion progress to reduce repeated work after interruptions. A checkpoint may be stored at:
-
-```text
-{VECTOR_LAKE_PATH}/chunks/checkpoint_{USER_ID}_{NAMESPACE}_{operation}.json
+Choose streaming to start uploading while files are still being read.
+```python
+result = index.add(files=["faq.txt"], processing_mode="streaming", max_concurrent_batches=2)
+print(result)
 ```
 
-The identity may include the user, namespace, and operation, such as `add`, `refresh`, or `insert`.
+- Sequential mode is the default and extracts every file before uploading. Both modes support path-mode `resume=True`; more concurrent requests use more memory and server capacity.
+- The default streaming concurrency is 1. See [configuration](configuration.md) and [11_streaming_and_resume.py](../examples/11_streaming_and_resume.py).
 
-Depending on the workflow:
+Use a callback to see which chunk names completed after a successful batch.
+```python
+def batch_done(chunk_names):
+    print(chunk_names)
 
-- Completed batches or files may be recorded.
-- Interrupted operations may resume from saved progress.
-- Successful runs may automatically remove checkpoints.
-- Launcher options such as `RESUME` and `START_FROM_BATCH` may control recovery.
-
-Cleanup behavior depends on the operation and whether failures occurred.
-
-**Important:** Do not modify or delete checkpoints during active ingestion. Before restarting from scratch, follow your installed version's recovery procedure to avoid duplicate or inconsistent content.
-
-## Batch Configuration
-
-The following are example settings, not guaranteed defaults. Verify supported names and values for your release.
-
-| Setting | Example default | Purpose |
-|---|---:|---|
-| `VECTOR_LAKE_MAX_FILES_PER_BATCH` | `100` | Maximum files per batch |
-| `VECTOR_LAKE_MAX_BATCH_SIZE_MB` | `1` | Configured batch size in MB |
-| `VECTOR_LAKE_STREAMING_MINIBATCH_FILES` | `10` | Files per streaming minibatch |
-| `VECTOR_LAKE_STREAMING_MINIBATCH_SIZE_MB` | `2` | Configured streaming minibatch size in MB |
-| `VECTOR_LAKE_TIMEOUT` | `240` seconds | Request timeout |
-| `VECTOR_LAKE_MAX_RETRIES` | `2` | Maximum configured retries |
-
-Actual batch sizes and limits depend on implementation.
-
-**Tuning guidelines:**
-- Start conservatively and increase values gradually.
-- Monitor latency, memory usage, and failure rates.
-- Account for document size and OCR overhead.
-- Verify timeout and retry behavior for long-running uploads.
-- Test sequential and streaming configurations separately.
-
-## Failure Auditing and Logs
-
-Example log paths and purposes are listed below. Actual paths and formats depend on configuration.
-
-| File | Purpose |
-|---|---|
-| `logs/run_operations.log` | Run-level events and execution details |
-| `logs/failed_files.jsonl` | Failed files or batches |
-| `logs/api_errors.csv` | API errors and batch details |
-| `logs/performance.csv` | Request latency, payload size, and HTTP status |
-| `logs/skipped_files.csv` | Skipped files |
-| `{VECTOR_LAKE_PATH}/chunks/run_<id>.json` | Per-run batch outcomes and processing results |
-
-### Troubleshooting
-
-1. Review run-level logs for the first error.
-2. Identify affected documents in the failure audit trail.
-3. Inspect API errors and HTTP status codes.
-4. Check whether skipped files were unsupported, unchanged, or excluded.
-5. Review run reports and checkpoint state before retrying.
-6. Retry a small subset of failed files before processing a large batch.
-
-Preserve relevant logs and reports when investigating recurring failures.
-
-## Filename Sanitization and Chunk Naming
-
-Documents may be split into chunks named using a pattern such as:
-
-```text
-{stem}_part{num}
+result = index.add(files=["faq.txt"], on_batch_success=batch_done)
+print(result)
 ```
 
-Here, `{stem}` is the filename without its extension, and `{num}` is the chunk number.
+`on_batch_success` works in sequential and streaming mode. Documents completed by the end-of-run retry are reported again at the end.
+## Failures and resume
 
-Some implementations sanitize filenames before processing. Sanitized names may appear in chunks, metadata, sidecar files, and checkpoints.
+Resume an interrupted upload with the same namespace, source folder, files and operation.
+```python
+result = index.add(files=["faq.txt"], processing_mode="streaming", resume=True)
+print(result)
+# {"failed_documents": [], "incomplete_documents": [], ...}
+```
 
-**Do not assume source filenames remain unchanged.** Before production ingestion:
+- Check `failed_documents`, `failure_reasons`, `incomplete_documents` and `recovered_parts`, plus extraction warnings. Unreadable files appear in `failed_documents` and logs say `nothing sent`.
+- Keep the entire `upload/chunks/` folder: its checkpoint and run files let the SDK reuse the upload ID and ask the server which parts it has. Do not remove checkpoints during an active run.
+- Finished documents are skipped even if their source changed; use `update` for those. A changed, unfinished document starts again.
+- Failed parts are retried up to three rounds; busy documents and remaining unsent parts are also retried. Invalid parts are not retried. `on_incomplete="discard"` drops staged parts after final failure; `"keep"` retains them. Interrupted or batch-limited runs retain them.
+- `resume=False` starts a new run and tries to discard the prior staged upload. Failed discards appear under `pending_discards` and are retried later.
 
-- Test using a copy of the source directory.
-- Verify whether sanitization modifies source files or only internal identifiers.
-- Check for collisions between sanitized filenames.
-- Keep backups when original filenames must be preserved.
-- Confirm the naming convention used by your SDK version.
+If the run files are lost, release an idle unfinished upload without deleting the stored document.
+```python
+print(index.release(ids=["faq.txt"]))
+# {"aborted": [...], "refused": [...], "not_staged": [...]} (possibly wrapped)
+```
 
-## Launcher Operations
+Active uploads are refused until idle long enough. Abandoned stages expire after 48 hours by default; self-hosted servers can change the expiry and release delay. See [delete and release](document-management.md#delete-and-release).
+## Details
 
-The `run.py` launcher may provide the following operations:
+The SDK extracts files, splits them into parts, and uploads batches before completed documents become searchable.
 
-| Operation | Purpose |
-|---|---|
-| `add` | Add source documents |
-| `refresh` | Reprocess existing documents |
-| `update` | May act as an alias for `refresh` |
-| `insert` | Insert documents at a supported corpus position |
-| `delete` | Remove indexed content using supported identifiers |
-| `query` | Retrieve relevant documents |
-| `health` | Check server health |
-| `info` | Inspect indexed documents or index information |
+| Stage | What to know |
+| --- | --- |
+| Discovery | `add()` finds supported files; `files=[...]` selects names. Source files are renamed on disk. Commas, reserved `_partN` names and names that identify the same document are refused. See [names](document-management.md#names-results-and-logs). |
+| Extraction | PDF, DOCX, PPTX and images are extracted as text; scanned content needs OCR. Image OCR text is stored once in an `IMAGE_EXTRACT` block. CSV and XLSX split by rows with headers; multiple sheets or blocks are flattened. JSON arrays split by element, JSONL by line, and text by blank lines. |
+| Large content | Long paragraphs split further at whitespace-only lines, line breaks, spaces, then inside words. Oversized CSV/XLSX rows split as text. Oversized JSONL lines and JSON elements fail the size check. Every JSONL line must be valid JSON. |
+| Parts | Parts and source information are saved in `upload/chunks/`. The size uses `max_batch_size_mb`, capped by the server limit. Excess old parts are removed; streaming can reuse matching cached parts, while sequential mode rechecks sources. |
+| Batches | Parts of different documents can be interleaved. Requests follow server size and file-count limits; the fallback file limit is 30. A manifest records the upload ID, part counts and hashes. |
 
-These are launcher operations and are not necessarily methods of the high-level `Index` class. For example, `refresh` or `health` may be available through the launcher but not through `Index`.
+A server can split parts further for search. To keep record-shaped text whole, use its configured delimiter (for example `--- New Entry ---`) before each record and separate records with blank lines. Without delimiter mode, rows can be split or merged; use delimiter-formatted `.txt` rather than JSONL when records must stay whole. See [document processing](document-processing.md).
 
-See the [API Reference](api-reference.md) for operation availability across the launcher, high-level SDK, and low-level client.
+These options apply to `add`, `update` and path-mode `insert`.
 
-## Best Practices
+| Option | Default | Use |
+| --- | --- | --- |
+| `processing_mode` | `"sequential"` | Choose `"sequential"` or `"streaming"`. |
+| `resume` | `False` | Continue a saved path-mode run. |
+| `start_from_batch`, `end_batch` | `1`, `None` | Set 1-based batch boundaries. Use `resume` instead for recovery; manual boundaries are intended for sequential mode. |
+| `on_batch_success` | `None` | Call a function with completed chunk names. |
+| `max_concurrent_batches` | `None` | Override streaming concurrency from configuration. |
+| `batch_delay` | `None` | Wait this many seconds between requests. |
+| `intelligent_segmentation` | `True` | Ask the server to use intelligent segmentation. |
+| `session_id` | `None` | Set an optional correlation token. |
 
-- Test ingestion and recovery with a small document collection first.
-- Back up original source documents.
-- Use checkpoints and resume options supported by your installed version.
-- Review failure logs and API errors before retrying.
-- Never modify checkpoints during active ingestion.
-- Tune batch sizes to document size, processing time, and backend limits.
-- Verify whether refresh and update replace existing chunks or can create duplicates.
-- Confirm launcher command behavior before using it in automated workflows.
+Direct in-memory insert accepts only `intelligent_segmentation` and `session_id` from this list and sends one request. Direct add and update do not use path-mode chunking or resume. See [API reference](api-reference.md).
+
+Documents normally become visible only after all parts arrive; self-hosted servers can change this setting. `add` skips identical content, keeps an unchanged source with different chunking, and conflicts on different content. `update` keeps the old version searchable until replacement completes and rejects unknown names. `insert` appends parts, with numbering fixed by its first batch. Retrying the same staged upload ID is safe, but an insert with an unknown network outcome is not automatically retried because it could append twice.
+
+A full store can reject uploads with HTTP 507. Delete unneeded documents; if even deletion fails with `STORE_FULL`, a self-hosted administrator must increase store size and restart, while hosted users should contact their service administrator. Every HTTP request has an `X-Request-ID`, reused for retries; save it and the error message for support. An earlier failed batch count can remain nonzero after a successful retry. See [troubleshooting](troubleshooting.md).

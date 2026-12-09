@@ -1,6 +1,22 @@
 """
 config.py — SDK configuration, loaded from env / .env file or constructor args.
 
+URL routing
+───────────
+Two layouts, chosen with split_ports (env VECTOR_LAKE_SPLIT_PORTS, default True):
+
+    split_ports=True  (default; a WaveflowDB node as util_run_app.py starts it: two apps)
+        POST {host}:{port}/top_matching_docs        query app on service_port
+        POST {host}:{port+1}/add_docs               upload app on service_port + 1
+    split_ports=False (one app serving both prefixes: the controller, or a single-port server)
+        POST {host}:{port}/query/top_matching_docs
+        POST {host}:{port}/upload/add_docs
+    no port (a domain behind nginx, routed by path)
+        POST {host}/query/...   and   POST {host}/upload/...
+
+To go through the controller: VECTOR_LAKE_HOST=http://<controller host>, VECTOR_LAKE_PORT=<its port, 8080 by
+default>, VECTOR_LAKE_SPLIT_PORTS=0.
+
 OCR configuration
 ─────────────────
 Local OCR (Tesseract):
@@ -24,7 +40,8 @@ Priority (highest → lowest) for every setting:
     2. Environment variables / .env file
     3. Hard-coded defaults
 """
-from __future__ import annotations 
+
+from __future__ import annotations
 
 import logging
 import os
@@ -102,6 +119,17 @@ def _is_ip_host(host: Optional[str]) -> bool:
         return False
 
 
+def _host_has_port(host: Optional[str]) -> bool:
+    """Return True if *host* already carries an explicit :port."""
+    if not host:
+        return False
+    parsed = urlparse(host if "://" in host else f"//{host}")
+    try:
+        return parsed.port is not None
+    except ValueError:
+        return False
+
+
 # Default extension list — includes image formats for OCR
 _DEFAULT_EXTENSIONS = (
     "txt,csv,xlsx,json,jsonl,py,docx,pdf,pptx,"
@@ -118,21 +146,21 @@ class Config:
 
     Batch / payload sizing
     ──────────────────────
-    max_files_per_batch (int, default 10)
-        Maximum number of chunk files sent in a single API call.
+    max_batch_size_mb (float, default 0.25)
+        The one batching setting: maximum size of one upload request in MB, and
+        the chunk size files are split into. Accepts fractional values, e.g. 0.5
+        for 500 KB. Env var: VECTOR_LAKE_MAX_BATCH_SIZE_MB. Lowered to the
+        server's upload_max_request_mb when that is smaller.
 
-    max_batch_size_mb (float, default 0.5)
-        Maximum payload size per API call in MB.  Accepts fractional values,
-        e.g. 0.5 for 500 KB.  The corresponding env var is
-        VECTOR_LAKE_MAX_BATCH_SIZE_MB.
-
-    streaming_minibatch_files (int, default 10)
-        Streaming mode: flush and upload as soon as this many chunks are ready.
-
-    streaming_minibatch_size_mb (float, default 0.5)
-        Streaming mode: also flush if the pending buffer exceeds this size in
-        MB.  Must be >= max_batch_size_mb so _flush_pending can always form at
-        least one complete batch.
+    Derived from it and from the server's /limits (no env vars):
+        files per request      = the server's upload_max_files_per_request
+                                 (30 when the server reports no limits)
+        streaming flush size   = 2 x the request size
+        streaming flush count  = 2 x the files per request
+    The keyword arguments max_files_per_batch, streaming_minibatch_files and
+    streaming_minibatch_size_mb override these for special cases such as tests
+    (max_files_per_batch can only lower the server's limit; a flush size below
+    the request size is raised to it).
 
     streaming_max_concurrent_batches (int, default 1)
         Streaming mode: maximum number of minibatch uploads allowed to be
@@ -145,8 +173,24 @@ class Config:
         request rate. The corresponding env var is
         VECTOR_LAKE_STREAMING_MAX_CONCURRENT_BATCHES.
 
+    on_incomplete (str, default "discard")
+        add / insert / refresh: what happens, at the end of a run, to a
+        document that still has failed parts after the end-of-run retry.
+        ``"discard"`` drops its staged parts on the server (abort_upload), so
+        nothing stays staged; upload it again once the cause is fixed.
+        ``"keep"`` leaves them staged, so ``resume=True`` sends only the
+        missing parts (staged parts expire on the server after 48 h idle).
+        Documents without a failure (an interrupted run, or one limited with
+        end_batch) are always kept. Env var: VECTOR_LAKE_ON_INCOMPLETE.
+
     Quick-start examples
     ─────────────────────
+    # Local cluster_api.py on 127.0.0.1:8080
+    Config(api_key="...", host="http://127.0.0.1", service_port=8080)
+
+    # Production domain behind nginx (no port; paths routed by proxy)
+    Config(api_key="...", host="https://waveflow-analytics.com")
+
     # Local OCR only (default)
     Config(api_key="...")
 
@@ -193,6 +237,10 @@ class Config:
         max_files_per_batch:        Optional[int]  = None,
         # CHANGED: type int → float, default 1 → 0.5 (500 KB per API call)
         max_batch_size_mb:          Optional[float] = None,
+        # CHANGED: legacy split-port deployment opt-in (see module docstring).
+        # Default False — matches cluster_api.py's single-port app.
+        split_ports:                Optional[bool]  = None,
+
         # ── Streaming mode ────────────────────────────────────────────────────
         # Upload begins once this many chunks are ready (or size threshold hit).
         # Smaller → first upload fires sooner; larger → fewer round-trips.
@@ -205,6 +253,8 @@ class Config:
         # Max minibatch uploads in flight at once in streaming mode.
         # Default 1 — sequential uploads, one at a time (original behaviour).
         streaming_max_concurrent_batches: Optional[int] = None,
+        # "discard" | "keep": documents with failed parts at the end of a run.
+        on_incomplete:        Optional[str]       = None,
         vector_lake_path:     Optional[str]       = None,
         log_dir:              Optional[str]       = None,
         allowed_extensions:   Optional[List[str]] = None,
@@ -265,6 +315,15 @@ class Config:
             else (_env_int("VECTOR_LAKE_PORT", 0) or None)
         )
 
+        # If the caller baked the port into host ("http://127.0.0.1:8080"),
+        # don't append a second one.
+        if self.service_port is not None and _host_has_port(self.host):
+            logger.warning(
+                "host=%r already contains a port — ignoring service_port=%d.",
+                self.host, self.service_port,
+            )
+            self.service_port = None
+
         # ── IP-address hosts require an explicit service_port ────────────────
         # Domain hosts (https://waveflow-analytics.com) are routed by nginx
         # via URL path and need no port. A bare IP has no reverse proxy in
@@ -274,57 +333,38 @@ class Config:
         # confusing "connection refused" instead of a clear config error.
         # We default it to 8030 (the standard service port) so IP hosts
         # work out of the box; pass service_port=... explicitly to override.
-        if self.service_port is None and _is_ip_host(self.host):
+        if self.service_port is None and _is_ip_host(self.host) and not _host_has_port(self.host):
             self.service_port = 8030
             logger.warning(
                 "host=%r looks like a raw IP address with no service_port "
-                "set — defaulting service_port to %d (query %s:%d, upload "
-                "%s:%d). Pass service_port=... explicitly to override or "
-                "silence this warning.",
+                "set — defaulting service_port to %d. Pass service_port=... "
+                "explicitly to override or silence this warning.",
                 self.host, self.service_port,
-                self.host, self.service_port,
-                self.host, self.service_port + 1,
             )
+
+        # CHANGED: legacy split-port layout is now opt-in and never inferred
+        # from the port number.
+        self.split_ports: bool = (
+            split_ports if split_ports is not None
+            else _env_bool("VECTOR_LAKE_SPLIT_PORTS", True)
+        )
+
         self.timeout: int           = timeout          or _env_int("VECTOR_LAKE_TIMEOUT",              300)
         self.max_retries: int       = max_retries      or _env_int("VECTOR_LAKE_MAX_RETRIES",            2)
 
-        # CHANGED: use is-not-None guard (handles 0 correctly); default 100 → 10
-        self.max_files_per_batch: int = (
-            max_files_per_batch
-            if max_files_per_batch is not None
-            else _env_int("VECTOR_LAKE_MAX_FILES_PER_BATCH", 1000)
-        )
+        # Override only (None = the server's limit); see the class docstring.
+        self.max_files_per_batch: Optional[int] = max_files_per_batch
 
         # CHANGED: float type via _env_float; default 1 MB → 0.5 MB (500 KB)
         self.max_batch_size_mb: float = (
             max_batch_size_mb
             if max_batch_size_mb is not None
-            else _env_float("VECTOR_LAKE_MAX_BATCH_SIZE_MB", .5)
+            else _env_float("VECTOR_LAKE_MAX_BATCH_SIZE_MB", .250)
         )
 
-        # CHANGED: default 10 → 100 — acts as a safety ceiling for very small
-        # chunks; in practice the 0.5 MB size threshold fires first for normal
-        # text/PDF chunks, so 100 is effectively a backstop not a primary limit.
-        self.streaming_minibatch_files: int = (
-            streaming_minibatch_files
-            if streaming_minibatch_files is not None
-            else _env_int("VECTOR_LAKE_STREAMING_MINIBATCH_FILES", 100)
-        )
-
-        # CHANGED: float type; default 5 MB → 0.5 MB — must stay >= max_batch_size_mb
-        self.streaming_minibatch_size_mb: float = (
-            streaming_minibatch_size_mb
-            if streaming_minibatch_size_mb is not None
-            else _env_float("VECTOR_LAKE_STREAMING_MINIBATCH_SIZE_MB", 0.5)
-        )
-
-        # CHANGED: validate that minibatch threshold is at least one batch's worth
-        if self.streaming_minibatch_size_mb < self.max_batch_size_mb:
-            raise ConfigError(
-                f"streaming_minibatch_size_mb ({self.streaming_minibatch_size_mb}) "
-                f"must be >= max_batch_size_mb ({self.max_batch_size_mb}). "
-                f"Otherwise the pending buffer can never fill a complete batch."
-            )
+        # Overrides only (None = derived); see the class docstring.
+        self.streaming_minibatch_files: Optional[int] = streaming_minibatch_files
+        self.streaming_minibatch_size_mb: Optional[float] = streaming_minibatch_size_mb
 
         self.extraction_workers: int = (
             extraction_workers
@@ -341,6 +381,14 @@ class Config:
             raise ConfigError(
                 f"streaming_max_concurrent_batches "
                 f"({self.streaming_max_concurrent_batches}) must be >= 1."
+            )
+
+        self.on_incomplete: str = (
+            on_incomplete or _env_str("VECTOR_LAKE_ON_INCOMPLETE", "discard") or "discard"
+        ).strip().lower()
+        if self.on_incomplete not in ("discard", "keep"):
+            raise ConfigError(
+                f"on_incomplete must be 'discard' or 'keep', got {self.on_incomplete!r}."
             )
 
         self.vector_lake_path: str  = vector_lake_path or _env_str("VECTOR_LAKE_PATH",    "upload")
@@ -440,31 +488,63 @@ class Config:
 
     # ── URL helpers ───────────────────────────────────────────────────────────
 
+    def _root(self, port: Optional[int]) -> str:
+        """Return ``{host}`` or ``{host}:{port}`` with no trailing slash."""
+        return f"{self.host}:{port}" if port else self.host
+
     @property
     def base_url_query(self) -> str:
-        return f"{self.host}:{self.service_port}" if self.service_port else f"{self.host}/query"
+        """
+        Base URL for /query/* routes.
+
+        split_ports=True (default): http://127.0.0.1:8030   (no path prefix)
+        split_ports=False:          http://127.0.0.1:8080/query
+        Behind nginx (no port):     https://waveflow-analytics.com/query
+        """
+        root = self._root(self.service_port)
+        if self.service_port and self.split_ports:
+            return root
+        return f"{root}/query"
 
     @property
     def base_url_upload(self) -> str:
-        return f"{self.host}:{self.service_port + 1}" if self.service_port else f"{self.host}/upload"
+        """
+        Base URL for /upload/* routes.
+
+        split_ports=True (default): http://127.0.0.1:8031   (service_port + 1, no path prefix)
+        split_ports=False:          http://127.0.0.1:8080/upload
+        Behind nginx (no port):     https://waveflow-analytics.com/upload
+        """
+        if self.service_port and self.split_ports:
+            return self._root(self.service_port + 1)
+        return f"{self._root(self.service_port)}/upload"
 
     @property
     def endpoints(self) -> Dict[str, str]:
-        if not hasattr(self, "_endpoints_cache"):
-            q, u = self.base_url_query, self.base_url_upload
-            self._endpoints_cache = {
-                "top_matching_docs":            f"{q}/top_matching_docs",
-                "top_matching_docs_with_data":  f"{q}/top_matching_docs_with_data",
-                "full_corpus_search":           f"{q}/full_corpus_search",
-                "add_docs":                     f"{u}/add_docs",
-                "refresh_docs":                 f"{u}/refresh_docs",
-                "delete_docs":                  f"{u}/delete_docs",
-                "insert_docs":                  f"{u}/insert_docs",
-                "health":                       f"{u}/health",
-                "get_namespace_details_by_userid": f"{u}/get_namespace_details_by_userid",
-                "get_docs_information":         f"{u}/get_docs_information",
-            }
-        return self._endpoints_cache
+        """
+        Fully-qualified URL for every server route the SDK calls.
+
+        CHANGED: built fresh on each access — the old cached version went
+        stale if host/service_port were mutated after first use.
+        """
+        q, u = self.base_url_query, self.base_url_upload
+        return {
+            "top_matching_docs":            f"{q}/top_matching_docs",
+            "top_matching_docs_with_data":  f"{q}/top_matching_docs_with_data",
+            "full_corpus_search":           f"{q}/full_corpus_search",
+            "scan":                         f"{q}/scan",
+            "chat_with_docs":               f"{q}/chat_with_docs",
+            "add_docs":                     f"{u}/add_docs",
+            "refresh_docs":                 f"{u}/refresh_docs",
+            "delete_docs":                  f"{u}/delete_docs",
+            "insert_docs":                  f"{u}/insert_docs",
+            "health":                       f"{u}/health",
+            "get_namespace_details_by_userid": f"{u}/get_namespace_details_by_userid",
+            "get_docs_information":         f"{u}/get_docs_information",
+            "upload_status":                f"{u}/upload_status",
+            "abort_upload":                 f"{u}/abort_upload",
+            "limits":                       f"{u}/limits",
+        }
 
     # CHANGED: repr shows KB when < 1 MB for clarity
     def __repr__(self) -> str:
@@ -473,7 +553,8 @@ class Config:
         size_str = f"{int(mb * 1024)} KB" if mb < 1.0 else f"{mb} MB"
         return (
             f"Config(host={self.host!r}, port={self.service_port}, "
-            f"batch={self.max_files_per_batch} files/{size_str}, "
+            f"split_ports={self.split_ports}, "
+            f"batch={self.max_files_per_batch or 'server limit'} files/{size_str}, "
             f"extraction_workers={self.extraction_workers}, "
             f"streaming_max_concurrent_batches={self.streaming_max_concurrent_batches}, "
             f"local_ocr={self.enable_ocr}, ocr_lang={self.ocr_lang!r}, "

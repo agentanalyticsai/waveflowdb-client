@@ -1,101 +1,121 @@
-# VQL — Vector Query Language
+# VQL: Vector Query Language
 
-Vector Query Language (VQL) lets you combine a natural-language search query with brace-based terms to narrow retrieval results. You can use it to search documents semantically while applying additional constraints to the content being retrieved.
-
-## Basic Query
-
-Use `SELECT TOP` to specify the maximum number of results, `WHERE QUERY IS` to describe what you are searching for, and `CONTAINS` to add targeted search terms.
+VQL combines a question with file names and filters. The question ranks passages by meaning; filters select terms or structured values.
 
 ```python
-query = '''SELECT TOP 5
-WHERE QUERY IS "patients with high sodium levels"
-CONTAINS {sodium} {(clinical trial)} {PID 555}'''
+from waveflowdb_client import VectorLake
 
-results = index.query(query)
-print(results)
+vl = VectorLake()  # reads VECTOR_LAKE_API_KEY from .env
+index = vl.Index("sdk_examples")
+result = index.query(
+    'SELECT TOP 5 FROM support WHERE QUERY IS "parcel arrived damaged" '
+    'CONTAINS {status:open and region:emea}',
+    top_k=5, filter=True)
+print(result)
 ```
 
-- `SELECT TOP 5`: Requests up to five results.
-- `WHERE QUERY IS`: Defines the natural-language search query.
-- `CONTAINS`: Specifies additional terms or constraints to guide retrieval.
+Use `filter=True` with the default `flat_filter` for a strict filter. See the [VQL examples](../examples/07_vql_queries.py), [search scores](search-and-retrieval.md), and [exact rows and SQL](vql-and-sql.md).
 
-The exact parsing behavior and supported syntax may depend on your backend version.
+## Write a query
 
-## Brace Syntax
-
-Use braces to specify terms and combine conditions.
-
-| Syntax | Meaning |
-|---|---|
-| `{A B}` | Requires both terms to match (implicit AND). |
-| `{A or B}` | Allows either term to match. |
-| `{(A B) or C}` | Groups a phrase-like expression with an alternative term. |
-| `{A} {B}` | Combines separate groups using implicit AND. |
-
-Example:
+Use these clauses to choose what to search.
 
 ```text
-{A B}
-{A or B}
-{(A B) or C}
-{A} {B}
+SELECT TOP 5 FROM support WHERE QUERY IS "damaged parcel" CONTAINS {status:open}
+SELECT FROM orders CONTAINS {status:shipped}
+SELECT FROM orders
 ```
 
-Use these expressions to make searches more specific than a natural-language query alone. Confirm phrase matching and operator precedence for your backend version.
+| Clause | Purpose |
+| --- | --- |
+| `SELECT TOP 5` | Up to five ranked search matches; ignored by exact reads. |
+| `FROM support, faq` | Select either file. A base name covers its parts; `support_part2` selects one part. Unknown names are rejected. |
+| `WHERE QUERY IS "..."` | Rank by meaning; the question's words are not hard conditions. |
+| `CONTAINS {...}` | Select matching terms or fields. |
 
-## Structured Data Filtering
+- Keywords are case-insensitive. Search requires a positive `TOP` and a nonempty quoted question; hybrid search also requires `FROM` or `CONTAINS`.
+- For `rows`, `count`, `scan_all`, and `sql`, `TOP` is ignored and the question is optional. Select at least a file or a filter. `scan` accepts a filter instead of VQL.
+- Without `FROM`, search uses the namespace. See [search and retrieval](search-and-retrieval.md) for search modes and result scores.
 
-When searching indexed JSON, NDJSON, or CSV data, you can use field-value expressions to target specific records.
+### File names in FROM
 
-### Filter by an exact field-value pair
+Use the stored file name without its extension, regardless of case.
+
+```text
+SELECT FROM sales, new_text_document
+```
+
+| Uploaded file | Name for `FROM` |
+| --- | --- |
+| `Sales.csv` | `sales` |
+| `Report (v2).PDF` | `report_(v2)` |
+| `New Text Document.txt` | `new_text_document` |
+| `Préço Final.xlsx` | `préço_final` |
+
+Names are stored in lower case with accented letters normalized. Spaces and `< > : " / \ | ? *` become `_`; repeated underscores collapse, and `.`, `_`, `-`, and spaces are trimmed from the ends. Other characters are kept. A comma separates names in `FROM`, so file names with commas are refused at upload.
+
+## Filter values
+
+Use `CONTAINS` to match words, whole field values, or ranges.
+
+```text
+SELECT FROM orders CONTAINS {status:shipped and sales:>=5000}
+```
+
+| Filter | Matches |
+| --- | --- |
+| `{refund}` | Word in row or passage text |
+| `{status:shipped}` | Whole category value, ignoring case |
+| `{customer_name:"land of toys inc."}` | Whole value containing spaces |
+| `{sales:>=7000}` | Numeric or date comparison (`>`, `>=`, `<`, `<=`) |
+| `{sales:[5000 TO 10000]}` | Inclusive range |
+| `{sales:[7000 TO *]}` | Open-ended range; `[* TO 10000]` also works |
+| `{created:[2026-01-01 TO 2026-12-31]}` | Inclusive ISO date range |
+
+- Quote multiword values and use the entire category value. Words of two characters or fewer may not be indexed.
+- Use cleaned column names: `Customer Name` becomes `customer_name`. A spaced name such as `{customer name:...}` is not a column filter. See [column names](vql-and-sql.md#column-names-are-cleaned-on-upload).
+- Numeric and date ranges need a typed column. A date without a year may remain text; an untyped field can fall back to word matching with a warning. See [typed columns](vql-and-sql.md#inspect-typed-columns).
+
+## Combine conditions
+
+Use `and`, `or`, `not`, and parentheses inside a group.
+
+```text
+{status:shipped and sales:>=5000}
+{(status:shipped or status:cancelled) and country:usa}
+{status:shipped and not country:usa}
+{a} OR {b} AND {c}
+```
+
+- Inside a group, `and` binds more tightly than `or`; `not` must follow `and`.
+- Between groups, use `AND` or `OR`; adjacent groups imply AND. Groups are evaluated left to right, so the last example means `({a} OR {b}) AND {c}`.
+- Put precedence inside one group, as in `{a or (b and c)}`. Do not nest braces or put parentheses or NOT between groups.
+
+## Validate a query
+
+Use `check` to show a syntax problem without raising an exception.
 
 ```python
-query = '''SELECT TOP 1
-WHERE QUERY IS "event_type"
-CONTAINS {transaction_id:c00d7eac-5b86-439e-956b-118583df6d67}'''
+from waveflowdb_client import vql
 
-results = index.query(query)
+text = 'SELECT TOP 5 FROM support WHERE QUERY IS "damaged parcel" CONTAINS {status:open}'
+result = vql.check(text, "hybrid")
+print(result)  # None when valid
 ```
 
-### Combine multiple field filters
+- `vql.validate(text, "hybrid")` returns a parsed object with `files`, `question`, `where`, and `top`; invalid input raises `vql.VQLSyntaxError`, a `ValueError`.
+- On invalid input, `check` returns `message`, `pos`, `hint`, and `pretty` with a caret. Validation checks syntax, not whether the file or typed column exists.
+- The `search` profile requires `TOP` and a question; `hybrid` also needs a file or filter. The `rows` grammar permits a bare `SELECT`, but exact read methods still require a file or filter.
+- Common mistakes include `TOP 0`, missing `TOP`, unclosed quotes or braces, empty or nested groups, dangling `AND`, parentheses between groups, and hybrid search without a filter. See [troubleshooting](troubleshooting.md).
 
-For example, to search for shipped orders from Delhi:
+## Details
+
+Escape quotes and backslashes when writing them inside a question.
 
 ```python
-query = '''SELECT TOP 10
-WHERE QUERY IS "shipped orders from Delhi"
-CONTAINS {status:shipped} {city:Delhi}'''
-
-results = index.query(query)
+query = r'''SELECT TOP 5 WHERE QUERY IS "a \"quoted\" phrase and C:\\docs"'''
+result = index.query(query)
+print(result)
 ```
 
-Here, `status:shipped` and `city:Delhi` represent field-value constraints. Ensure the field names and values match the data available in your indexed documents.
-
-## Search Modes
-
-VQL retrieval can support different search strategies, depending on the backend configuration.
-
-- **`flat`** — Combines semantic search results with hybrid filtering.
-- **`flat_filter`** — Applies filtering as a constraint before semantic ranking.
-
-The low-level API may expose these options through parameters such as `search_type` and `hybrid_filter`. Check the [API Reference](api-reference.md) for the supported parameters and their requirements in your installed version.
-
-## Search Behavior and Limitations
-
-Keep the following considerations in mind when constructing VQL queries:
-
-- **Short tokens and numbers:** Tokens of two characters or fewer and numeric-only tokens may not be indexed. Prefer contextual expressions such as `{context_status_code:400}` over `{400}` when searching for numeric values.
-- **Term matching:** Search terms may need to match the indexed text after normalization. Check whether stemming, synonyms, or other text transformations are supported.
-- **Empty filter groups:** A group that becomes empty after normalization may not contribute a constraint.
-- **No matching filter terms:** Depending on the backend's fallback behavior, retrieval may continue with semantic search when filter terms do not match.
-
-These behaviors can affect search results. Test them against known documents before relying on them in production.
-
-## Tips for Effective Queries
-
-- Start with a clear natural-language query and add constraints incrementally.
-- Use `SELECT TOP` to control the number of requested results.
-- Use brace expressions to narrow the search to relevant terms or field values.
-- Keep structured field names and values consistent across your indexed data.
-- Avoid relying on very short tokens or numeric-only terms.
-- Test queries against documents with known content to verify the expected results.
+Questions accept single or double quotes. Escape the matching quote and backslash with a backslash; use `\'` for an apostrophe inside a single-quoted question. The SDK escapes the question for you when you use `filters=` with plain text.

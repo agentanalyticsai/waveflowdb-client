@@ -46,7 +46,8 @@ The minibatch boundaries are controlled by:
 These are separate from max_files_per_batch / max_batch_size_mb, which still
 govern the regular create_batches() path.
 """
-from __future__ import annotations 
+
+from __future__ import annotations
 
 import csv
 import hashlib
@@ -65,14 +66,21 @@ from pathlib import Path
 from typing import Dict, Generator, List, Optional, Tuple
 import os
 import re
+import unicodedata
 from .exceptions import FileProcessingError, UnsupportedFileTypeError
 from .models import VersionedChunkName
 
 logger = logging.getLogger(__name__)
 
-# csv.reader refuses any single field > 128 KB by default; lift it so big cells
-# reach the chunker (which handles oversized rows explicitly) instead of failing.
-csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
+# Let the csv reader take cells of any size (the default limit is 131,072 characters). sys.maxsize does not fit the
+# C long on Windows, so step down until the value is accepted.
+_csv_limit = sys.maxsize
+while True:
+    try:
+        csv.field_size_limit(_csv_limit)
+        break
+    except OverflowError:
+        _csv_limit //= 2
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -102,11 +110,30 @@ def _read_plain(path: str, encoding: str = "utf-8") -> str:
 
 
 def _extract_pdf_fallback(path: str) -> str:
-    """Fallback PDF extraction using PyPDF2 (no OCR, no image tracking)."""
+    """Fallback PDF extraction, text layer only (no OCR, no image tracking): pypdfium2, else PyPDF2."""
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        pdfium = None
+    if pdfium is not None:
+        doc = pdfium.PdfDocument(path)
+        try:
+            pages = []
+            for i in range(len(doc)):
+                page = doc[i]
+                textpage = page.get_textpage()
+                try:
+                    pages.append(textpage.get_text_range() or "")
+                finally:
+                    textpage.close()
+                    page.close()
+            return "\n\n".join(pages)
+        finally:
+            doc.close()
     try:
         import PyPDF2
     except ImportError as exc:
-        raise FileProcessingError(f"PyPDF2 not installed: {exc}") from exc
+        raise FileProcessingError(f"Neither pypdfium2 nor PyPDF2 is installed: {exc}") from exc
     parts: List[str] = []
     with open(path, "rb") as f:
         reader = PyPDF2.PdfReader(f)
@@ -199,7 +226,7 @@ _FALLBACK_EXTRACTORS = {
 # files instead of extracted slide text.
 _TEXT_LIKE   = {"txt", "py", "ipynb", "pdf", "docx", "doc", "pptx"}
 _RECORD_LIKE = {"csv", "jsonl", "ndjson", "xlsx"}
-_ATOMIC      = {"json"}
+_ATOMIC      = {"json"}   # one chunk; a top-level array larger than the chunk size is split by element
 
 # Image file extensions handled by ImageFileExtractor
 _IMAGE_EXTS  = {".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"}
@@ -239,7 +266,7 @@ def extract_text(
         strategy="hybrid"  — local first, cloud fallback when quality is low
         strategy="cloud"   — skip local, go straight to cloud engine
 
-    Falls back to plain extraction when pymupdf / pytesseract are absent.
+    Falls back to plain extraction when pypdfium2 / pytesseract are absent.
     """
     p   = Path(file_path)
     ext = p.suffix.lower()
@@ -275,7 +302,7 @@ def extract_text(
             except Exception as exc:
                 logger.warning("Cloud-only extraction failed for %s (%s); falling back.", file_path, exc)
 
-        # Hybrid or local — requires pymupdf + pytesseract
+        # Hybrid or local — requires pypdfium2 (PDF) + pytesseract
         if _RICH_EXTRACTORS:
             try:
                 local = ExtractorFactory.get_extractor(p, enable_ocr=enable_ocr)
@@ -297,8 +324,8 @@ def extract_text(
         # OCR was requested but rich stack not installed — hard error
         if enable_ocr:
             raise FileProcessingError(
-                f"OCR was requested for '{p.name}' but pymupdf/pytesseract are not installed.\n"
-                f"Run: pip install pymupdf pytesseract\n"
+                f"OCR was requested for '{p.name}' but pypdfium2/pytesseract are not installed.\n"
+                f"Run: pip install pypdfium2 pytesseract\n"
                 f"Or set enable_ocr=False in Config to extract text layer only."
             )
 
@@ -335,159 +362,286 @@ _BLOCK_RE = _re.compile(
 )
 
 
-# The server limits the HTTP request body, not the chunk file. The client sends
-# chunk text inside a JSON body (requests.post(json=...) -> ensure_ascii=True),
-# so a chunk's cost is its JSON-ENCODED size: "\n" becomes 2 bytes, '"' becomes
-# 2, non-ASCII becomes 6+. Every size in this module is measured that way.
-# The encoded size is always >= the raw UTF-8 size, so file size <= limit too.
-_WIRE_BASE_RESERVE     = 2048   # request-body fields outside the file texts
-_WIRE_PER_FILE_RESERVE = 1024   # per-file name/meta/timestamp + JSON punctuation
-
-
-def _blen(s: str) -> int:
-    """Size of *s* as it appears inside the JSON request body, in bytes."""
-    return len(json.dumps(s)) - 2          # minus the surrounding quotes
-
-
-def _char_wire(c: str) -> int:
-    """JSON-encoded size of one character (matches json.dumps, ensure_ascii=True)."""
-    o = ord(c)
-    if o < 0x20:
-        return 2 if c in "\n\r\t\b\f" else 6
-    if c == '"' or c == "\\":
-        return 2
-    if o <= 0x7F:
-        return 1
-    return 6 if o <= 0xFFFF else 12
-
-
-def _chunk_wire_size(path) -> int:
-    """JSON-encoded size of a chunk file, read the same way the client reads it."""
-    return _blen(Path(path).read_text(encoding="utf-8", errors="replace"))
-
-
-def _hard_split_text(s: str, limit: int) -> List[str]:
-    """
-    Last-resort split of *s* into pieces whose JSON-encoded size is at most
-    *limit* bytes. Splits between characters, so multi-byte characters are
-    never cut in half.
-    """
-    limit = max(limit, 12)             # widest single character (astral pair)
-    out: List[str] = []
-    start, used = 0, 0
-    for i, c in enumerate(s):
-        w = _char_wire(c)
-        if used + w > limit:
-            out.append(s[start:i])
-            start, used = i, 0
-        used += w
-    if start < len(s):
-        out.append(s[start:])
-    return out
-
-
-def _text_units(text: str, limit: int):
-    """
-    Yield ``(unit, sep)`` pairs, each unit guaranteed <= *limit* bytes.
-    *sep* is the separator that precedes the unit when it is appended to a
-    chunk that already has content.
-
-    Degrades in levels so nothing ever exceeds the limit:
-        paragraph (blank-line separated)  ->  line  ->  hard byte split
-    """
-    for para in text.split("\n\n"):
-        para = para.strip()
-        if not para:
-            continue
-        if _blen(para) <= limit:
-            yield para, "\n\n"
-            continue
-        first = True
-        for line in para.split("\n"):
-            lsep = "\n\n" if first else "\n"
-            first = False
-            if _blen(line) <= limit:
-                yield line, lsep
-            else:
-                for k, piece in enumerate(_hard_split_text(line, limit)):
-                    yield piece, (lsep if k == 0 else "")
-
-
-_BLOCK_PARTS_RE = _re.compile(
-    r'^(<<<IMAGE_EXTRACT[^>]*>>>)\n?(.*?)\n?(<<<END_IMAGE_EXTRACT>>>)$', _re.DOTALL,
+# Ways to split a paragraph that is larger than one part, tried in this order: a line holding only spaces
+# (PDFs often have those instead of empty lines), any line break, any space. Each separator stays with the piece
+# before it, so the pieces put back together are the paragraph.
+_OVERSIZE_SEPARATORS = (
+    _re.compile(r"(\n[ \t\r\f\v\u00a0]*\n)"),
+    _re.compile(r"(\n)"),
+    _re.compile(r"([ \t\u00a0]+)"),
 )
 
 
-def _pack_units(units, limit: int) -> List[str]:
-    """Greedy-pack ``(unit, sep)`` pairs into chunks of <= *limit* bytes."""
-    chunks: List[str] = []
-    cur: List[str] = []
-    cur_b = 0
-    for unit, sep in units:
-        ub = _blen(unit)
-        sb = _blen(sep) if cur else 0
-        if cur and cur_b + sb + ub > limit:
-            chunks.append("".join(cur))
-            cur, cur_b, sb = [], 0, 0
-        if cur:
-            cur.append(sep)
-        cur.append(unit)
-        cur_b += sb + ub
+def _utf8_len(s: str) -> int:
+    return len(s.encode("utf-8"))
+
+
+def _hard_cut(text: str, limit: int) -> List[str]:
+    """Cut text into pieces of at most `limit` UTF-8 bytes, never inside a character."""
+    out, cur, cur_b = [], [], 0
+    for ch in text:
+        b = _utf8_len(ch)
+        if cur and cur_b + b > limit:
+            out.append("".join(cur))
+            cur, cur_b = [], 0
+        cur.append(ch)
+        cur_b += b
     if cur:
-        chunks.append("".join(cur))
-    return chunks
+        out.append("".join(cur))
+    return out
 
 
-def _block_units(block: str, limit: int):
+def split_oversize_paragraph(para: str, limit: int, level: int = 0) -> List[str]:
     """
-    Units for one IMAGE_EXTRACT block. A block that fits stays whole. One that
-    doesn't is split on its inner OCR text and every piece is re-wrapped in its
-    own open/close markers, so provenance survives and each piece still fits.
+    Split one paragraph larger than `limit` UTF-8 bytes into pieces of at most `limit` bytes: at whitespace-only
+    lines first, then at line breaks, then at spaces, and only as a last resort inside a word. Neighbouring pieces
+    are packed together up to the limit, so a page of short lines does not become many tiny parts. Joining the
+    returned pieces gives back the paragraph (apart from whitespace at the cuts).
     """
-    if _blen(block) <= limit:
-        yield block, "\n\n"
-        return
-    m = _BLOCK_PARTS_RE.match(block)
-    if m:
-        open_m, inner, close_m = m.groups()
-        budget = limit - (_blen(open_m) + _blen(close_m) + _blen("\n\n"))
-        if budget >= 64:
-            for piece in _pack_units(_text_units(inner, budget), budget):
-                yield f"{open_m}\n{piece}\n{close_m}", "\n\n"
-            return
-    for piece in _hard_split_text(block, limit):      # degenerate marker: plain split
-        yield piece, "\n\n"
+    if _utf8_len(para) <= limit:
+        return [para]
+    if level >= len(_OVERSIZE_SEPARATORS):
+        return _hard_cut(para, limit)
+    bits = _OVERSIZE_SEPARATORS[level].split(para)
+    pieces = []                                   # text + its separator
+    for i in range(0, len(bits), 2):
+        pieces.append(bits[i] + (bits[i + 1] if i + 1 < len(bits) else ""))
+    if len(pieces) == 1:                          # this separator does not occur: try the next one
+        return split_oversize_paragraph(para, limit, level + 1)
+    out, cur, cur_b = [], [], 0
+    for piece in pieces:
+        pb = _utf8_len(piece)
+        if pb > limit:                            # still too big on its own: split it with the next separator
+            if cur:
+                out.append("".join(cur))
+                cur, cur_b = [], 0
+            out.extend(split_oversize_paragraph(piece, limit, level + 1))
+            continue
+        if cur and cur_b + pb > limit:
+            out.append("".join(cur))
+            cur, cur_b = [], 0
+        cur.append(piece)
+        cur_b += pb
+    if cur:
+        out.append("".join(cur))
+    return [o.strip() for o in out if o.strip()]
 
 
 def paragraph_chunk(text: str, max_chars: int) -> List[str]:
     """
-    Split *text* into chunks whose JSON-encoded size is AT MOST *max_chars*
-    bytes (a hard limit — the name is historical; it is a byte budget).
+    Split text on blank lines.
 
-    Splitting degrades in levels — blank-line paragraphs, then lines, then a
-    hard byte split on a character boundary — so a single huge paragraph, a
-    log with no blank lines, or a one-line dump can no longer produce an
-    oversized chunk. IMAGE_EXTRACT blocks are kept whole when they fit;
-    oversized ones are split with markers re-wrapped on every piece.
+    A paragraph larger than one part (PDF text often has no empty lines at all) is split further by
+    split_oversize_paragraph; every other paragraph is kept whole, exactly as before.
+
+    Image-origin markers are kept together with their content: the chunker
+    never splits inside a marker block so provenance is preserved across all
+    output chunk files.
+
+    NOTE: max_chars is treated as a UTF-8 byte limit (not a character count)
+    so that on-disk chunk sizes are guaranteed to stay under the batch limit.
     """
-    def _all_units():
-        for seg in _BLOCK_RE.split(text):
-            if _BLOCK_RE.fullmatch(seg):
-                yield from _block_units(seg.strip(), max_chars)
-            else:
-                yield from _text_units(seg, max_chars)
+    segments = _BLOCK_RE.split(text)
+    paragraphs: List[str] = []
 
-    return _pack_units(_all_units(), max_chars) or [text]
+    for seg in segments:
+        if _BLOCK_RE.fullmatch(seg):
+            paragraphs.append(seg.strip())
+        else:
+            for p in seg.split("\n\n"):
+                p = p.strip()
+                if not p:
+                    continue
+                if len(p.encode("utf-8")) + 2 > max_chars:
+                    paragraphs.extend(split_oversize_paragraph(p, max(1, max_chars - 2)))
+                else:
+                    paragraphs.append(p)
+
+    chunks: List[str] = []
+    current: List[str] = []
+    current_bytes = 0
+
+    for para in paragraphs:
+        para_bytes = len(para.encode("utf-8")) + 2  # +2 for "\n\n" separator
+        if current and current_bytes + para_bytes > max_chars:
+            chunks.append("\n\n".join(current))
+            current = []
+            current_bytes = 0
+        current.append(para)
+        current_bytes += para_bytes
+
+    if current:
+        chunks.append("\n\n".join(current))
+
+    return chunks or [text]
 
 
-def _csv_row_bytes(row) -> bytes:
+def _csv_row_bytes(row) -> int:
     """
-    Serialize one row exactly as it will appear on disk: real CSV quoting,
-    "\\n" terminator (no CRLF), UTF-8. len() of this IS the on-disk size.
+    Exact on-disk size of *row* as _write_csv writes it: csv quoting (fields with
+    commas, quotes or newlines are quoted, inner quotes doubled) plus the "\\r\\n"
+    line terminator, UTF-8 encoded. Used by the CSV/XLSX splitters so a chunk file
+    never ends up larger than the batch size limit.
     """
     buf = io.StringIO()
-    csv.writer(buf, lineterminator="\n").writerow(row)
-    return buf.getvalue().encode("utf-8")
+    csv.writer(buf).writerow(row)
+    return len(buf.getvalue().encode("utf-8"))
+
+
+def _write_if_changed(dst: Path, text: str) -> bool:
+    """Write text to dst unless dst already holds exactly that text. Returns True if written.
+    Written as UTF-8 bytes with "\n" kept as is (no "\r\n" on Windows), so the file on disk
+    has exactly the byte size the chunker counted."""
+    data = text.encode("utf-8")
+    if dst.exists():
+        try:
+            if dst.read_bytes() == data:
+                return False
+        except OSError:
+            pass
+    dst.write_bytes(data)
+    return True
+
+
+# ── chunk notes ────────────────────────────────────────────────────────────────
+# One small JSON file per source in the chunks folder, `{stem}.chunks.json`, written
+# whenever the source is chunked: what the chunk files were made from. Existing chunk
+# files are reused only while the note still matches the source and the chunk size,
+# so an edited source or a changed max_batch_size_mb is always chunked again.
+# "src_md5" is the fingerprint of the source file sent in the upload manifest.
+
+CHUNK_NOTE_VERSION = 2   # 2: chunk files written with "\n" line ends (v1 files could exceed the limit on Windows)
+
+
+def chunk_note_path(chunks_dir, stem: str) -> Path:
+    return Path(chunks_dir) / f"{stem}.chunks.json"
+
+
+def read_chunk_note(chunks_dir, stem: str) -> Optional[dict]:
+    try:
+        return json.loads(chunk_note_path(chunks_dir, stem).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _md5_of_file(path: Path) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_chunk_note(chunks_dir, src: Path, max_bytes: int, parts: int) -> None:
+    st = src.stat()
+    note = {"v": CHUNK_NOTE_VERSION, "src_size": st.st_size, "src_mtime_ns": st.st_mtime_ns,
+            "max_bytes": int(max_bytes), "parts": int(parts), "src_md5": _md5_of_file(src)}
+    tmp = chunk_note_path(chunks_dir, src.stem).with_suffix(".tmp")
+    tmp.write_text(json.dumps(note), encoding="utf-8")
+    os.replace(tmp, chunk_note_path(chunks_dir, src.stem))
+
+
+def chunk_note_matches(chunks_dir, src: Path, max_bytes: int, parts: int) -> bool:
+    """True when the chunk files on disk were made from this exact source file with this chunk size."""
+    note = read_chunk_note(chunks_dir, src.stem)
+    if not note or note.get("v") != CHUNK_NOTE_VERSION:
+        return False
+    try:
+        st = src.stat()
+    except OSError:
+        return False
+    return (note.get("src_size") == st.st_size and note.get("src_mtime_ns") == st.st_mtime_ns
+            and note.get("max_bytes") == int(max_bytes) and note.get("parts") == parts)
+
+
+def _remove_extra_parts(chunks_dir: Path, chunk_name_fn, keep: int) -> int:
+    """
+    Delete this source's chunk files numbered above `keep` (chunk_name_fn(n) gives the
+    file name of part n). Returns how many were deleted.
+    """
+    first = chunk_name_fn(1)
+    m = _re.match(r"^(.*_part)1(\.[^.]+)$", first)
+    if not m:
+        return 0
+    pat = _re.compile(rf"^{_re.escape(m.group(1))}(\d+){_re.escape(m.group(2))}$")
+    removed = 0
+    for p in Path(chunks_dir).iterdir():
+        mm = pat.match(p.name)
+        if mm and int(mm.group(1)) > keep and p.is_file():
+            try:
+                p.unlink()
+                removed += 1
+            except OSError as exc:
+                logger.warning("Could not remove leftover chunk file %s: %s", p.name, exc)
+    return removed
+
+
+def _csv_line(row) -> str:
+    """One row as _write_csv writes it (csv quoting, "\r\n" terminator)."""
+    buf = io.StringIO()
+    csv.writer(buf).writerow(row)
+    return buf.getvalue()
+
+
+def _split_text_bytes(text: str, max_bytes: int) -> List[str]:
+    """Cut text into pieces of at most max_bytes UTF-8 bytes, never inside a character and, when a space or line
+    break falls in the last fifth of a piece, at that break."""
+    pieces: List[str] = []
+    while text:
+        if len(text.encode("utf-8")) <= max_bytes:
+            pieces.append(text)
+            break
+        cut = text.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+        brk = max(cut.rfind(" "), cut.rfind("\n"))
+        if brk >= int(len(cut) * 0.8):
+            cut = cut[:brk + 1]
+        pieces.append(cut)
+        text = text[len(cut):]
+    return pieces
+
+
+def _write_row_as_text(header: List[str], row: List[str], safe_limit: int, chunks_dir: Path,
+                       base_chunk_name_fn, part: int) -> List[str]:
+    """A row too large for one chunk: written as plain text over consecutive chunk files, each holding the CSV header
+    line, a note naming the piece, and a slice of the row's CSV text, each file <= safe_limit bytes. The text stays
+    searchable; the row is no longer a CSV row."""
+    head = _csv_line(header)
+    room = safe_limit - len(head.encode("utf-8")) - len("[row split as text, piece 99999 of 99999]\r\n")
+    if room < 1024:                                   # a header nearly as large as the limit: leave it out
+        head = ""
+        room = safe_limit - len("[row split as text, piece 99999 of 99999]\r\n")
+    pieces = _split_text_bytes(_csv_line(row), room)
+    out = []
+    for i, piece in enumerate(pieces, 1):
+        dst = chunks_dir / base_chunk_name_fn(part + i - 1)
+        dst.write_bytes((head + f"[row split as text, piece {i} of {len(pieces)}]\r\n" + piece).encode("utf-8"))
+        out.append(str(dst))
+    return out
+
+
+def clean_header(header: List[str], source: str = "") -> List[str]:
+    """Column names made SQL-friendly, like clean_filename does for files: lower case, accents in one form (NFC), unsafe
+    characters and runs of spaces become one "_", stray spaces and underscores at the ends go ("PRODUCT " -> "product",
+    "ORDER NUMBER" -> "order_number"), so the same column spelled Sales in one file and SALES in another is one column.
+    Names that clash after cleaning get _2, _3 ...; an empty name becomes col_<n>. Always applied: the node's rule
+    (names.column_name), so a stored column can always be named in a filter."""
+    from .names import column_name
+    out: List[str] = []
+    seen: Dict[str, int] = {}
+    changed: List[str] = []
+    for i, raw in enumerate(header, 1):
+        name = column_name(raw) or f"col_{i}"
+        base, n = name, 1
+        while name.lower() in seen:
+            n += 1
+            name = f"{base}_{n}"
+        seen[name.lower()] = 1
+        if name != raw:
+            changed.append(f"{raw!r} -> {name!r}")
+        out.append(name)
+    if changed:
+        logger.info("'%s': column names cleaned: %s", source, "; ".join(changed[:12]) + (" ..." if len(changed) > 12 else ""))
+    return out
 
 
 def _split_csv_safe(
@@ -497,14 +651,14 @@ def _split_csv_safe(
     base_chunk_name_fn,
 ) -> List[str]:
     """
-    Split a CSV by rows into chunk files of AT MOST *safe_limit* bytes.
+    Split a CSV by rows; never break a row across chunks. Each chunk file is the
+    header plus whole rows, and its exact size on disk stays <= safe_limit.
 
-    Sizes are measured as JSON-encoded bytes of the exact text that gets
-    written (header, quoting and terminators included), which is what the
-    request body carries; chunks are written with write_bytes() so the file
-    itself is never larger than that. A row that can't fit even
-    alone (header + row > limit) is split as plain text pieces with a warning
-    rather than aborting the whole file.
+    Every row written has at most as many fields as the header. A row with more
+    fields (typically a text value with commas that the source file did not quote)
+    keeps its first len(header) - 1 fields, and the remaining fields are joined with
+    "," into the last column, so no text is lost and the server can parse the chunk.
+    Such rows are counted and reported in one warning per file.
     """
     p = Path(file_path)
     output_files: List[str] = []
@@ -525,54 +679,65 @@ def _split_csv_safe(
             header = next(reader)
         except StopIteration:
             raise FileProcessingError(f"CSV file is empty: {file_path}")
+        header = clean_header(header, p.name)
 
-        header_b = _csv_row_bytes(header)
-        header_w = _blen(header_b.decode("utf-8"))
-        if header_w >= safe_limit:
-            raise FileProcessingError(
-                f"CSV header alone ({header_w} bytes) exceeds safe limit ({safe_limit} bytes)"
-            )
-
-        part = 1
-        buf: List[bytes] = []
-        size = header_w
-
-        def _emit(data: bytes) -> None:
-            nonlocal part
-            out = chunks_dir / base_chunk_name_fn(part)
-            out.write_bytes(data)
-            output_files.append(str(out))
-            part += 1
-
-        def _flush() -> None:
-            nonlocal buf, size
-            if buf:
-                _emit(header_b + b"".join(buf))
-            buf, size = [], header_w
+        header_bytes = _csv_row_bytes(header)
+        part, rows, current_size = 1, [], header_bytes
+        n_cols = len(header)
+        repaired, first_line = 0, None
+        oversize, oversize_line = 0, None
 
         for row in reader:
-            rb = _csv_row_bytes(row)
-            rw = _blen(rb.decode("utf-8"))
-
-            if header_w + rw > safe_limit:
-                # Row can't fit even alone — keep the data, split as text.
-                _flush()
-                logger.warning(
-                    "CSV row of %d bytes in %s exceeds the %d-byte limit — "
-                    "splitting it into text pieces (header not repeated).",
-                    len(rb), p.name, safe_limit,
-                )
-                for piece in _hard_split_text(rb.decode("utf-8"), safe_limit):
-                    _emit(piece.encode("utf-8"))
+            if n_cols and len(row) > n_cols:
+                row = row[:n_cols - 1] + [",".join(row[n_cols - 1:])]
+                repaired += 1
+                first_line = first_line or reader.line_num
+            try:
+                row_bytes = _csv_row_bytes(row)
+            except Exception:
                 continue
 
-            if size + rw > safe_limit:
-                _flush()
-            buf.append(rb)
-            size += rw
+            if header_bytes + row_bytes > safe_limit:     # one row larger than a chunk: write it as text
+                if rows:
+                    out = chunks_dir / base_chunk_name_fn(part)
+                    _write_csv(out, header, rows)
+                    output_files.append(str(out))
+                    part += 1
+                    rows, current_size = [], header_bytes
+                written = _write_row_as_text(header, row, safe_limit, chunks_dir, base_chunk_name_fn, part)
+                output_files += written
+                part += len(written)
+                oversize += 1
+                oversize_line = oversize_line or reader.line_num
+                continue
 
-        _flush()
+            if current_size + row_bytes > safe_limit and rows:
+                out = chunks_dir / base_chunk_name_fn(part)
+                _write_csv(out, header, rows)
+                output_files.append(str(out))
+                part += 1
+                rows, current_size = [], header_bytes
 
+            rows.append(row)
+            current_size += row_bytes
+
+        if rows:
+            out = chunks_dir / base_chunk_name_fn(part)
+            _write_csv(out, header, rows)
+            output_files.append(str(out))
+
+    if repaired:
+        logger.warning(
+            "'%s': %d row(s) had more fields than the header (%d); the extra fields "
+            "were merged into the last column '%s' (first at line %d).",
+            p.name, repaired, n_cols, header[-1], first_line,
+        )
+    if oversize:
+        logger.warning(
+            "'%s': %d row(s) larger than the chunk size (%d bytes) were split as plain text over several chunks "
+            "(first at line %d); their text is searchable but they are no longer CSV rows.",
+            p.name, oversize, safe_limit, oversize_line,
+        )
     return output_files
 
 
@@ -581,6 +746,23 @@ def _write_csv(path: Path, header: List[str], rows: List[List[str]]) -> None:
         w = csv.writer(f)
         w.writerow(header)
         w.writerows(rows)
+
+
+def _as_plain_table(header: List[str], rows: List[list], source: str = ""):
+    """A workbook that holds ONE table (one sheet, one block of cells) is loaded like a CSV file: its first row is the
+    header and every other row is a data row with its own columns, so typed columns, rows/count and SQL work on it.
+    Any other workbook (several sheets or several blocks) keeps the flattened layout sheet / table / row, where each
+    row's cells are joined into the text column `row`."""
+    if len(rows) < 2 or len({(r[0], r[1]) for r in rows}) != 1:
+        return header, rows
+    parsed = [next(csv.reader([str(r[2])]), []) for r in rows]
+    head = parsed[0]
+    if not head or any(str(h).strip() == "" for h in head):
+        return header, rows                         # no usable header row: keep the flattened layout
+    width = len(head)
+    body = [(p + [""] * width)[:width] if len(p) <= width else p[:width - 1] + [",".join(p[width - 1:])] for p in parsed[1:]]
+    logger.info("'%s': one table in the workbook: loaded with its own %d columns, %d rows", source, width, len(body))
+    return head, body
 
 
 def _split_xlsx_safe(
@@ -597,7 +779,8 @@ def _split_xlsx_safe(
     same writer _split_csv_safe uses for genuine .csv files. Real CSV
     quoting means embedded commas, quotes, or newlines in any cell value are
     escaped correctly instead of corrupting row/column boundaries. Never
-    breaks a row across chunks.
+    breaks a row across chunks; each chunk file's exact size on disk stays
+    <= safe_limit.
     """
     if not _RICH_EXTRACTORS:
         raise FileProcessingError(
@@ -609,22 +792,30 @@ def _split_xlsx_safe(
     )
     if not rows:
         raise FileProcessingError(f"XLSX file has no extractable data: {file_path}")
+    header, rows = _as_plain_table(header, rows, Path(file_path).name)
+    header = clean_header([str(h) if h is not None else "" for h in header], Path(file_path).name)
 
     output_files: List[str] = []
-    header_bytes = len(",".join(header).encode("utf-8"))
+    header_bytes = _csv_row_bytes(header)
     part, buf_rows, current_size = 1, [], header_bytes
+    oversize = 0
 
     for row in rows:
         row_strs = [str(v) if v is not None else "" for v in row]
-        # Byte estimate is approximate (doesn't account for CSV quoting
-        # overhead) — same approximation _split_csv_safe already uses, kept
-        # consistent rather than exact. +2 covers the row separator.
-        row_bytes = len(",".join(row_strs).encode("utf-8")) + 2
+        row_bytes = _csv_row_bytes(row_strs)
 
-        if row_bytes > safe_limit:
-            raise FileProcessingError(
-                f"A single XLSX row exceeds safe limit ({safe_limit} bytes)"
-            )
+        if header_bytes + row_bytes > safe_limit:         # one row larger than a chunk: write it as text
+            if buf_rows:
+                out = chunks_dir / base_chunk_name_fn(part)
+                _write_csv(out, header, buf_rows)
+                output_files.append(str(out))
+                part += 1
+                buf_rows, current_size = [], header_bytes
+            written = _write_row_as_text(header, row_strs, safe_limit, chunks_dir, base_chunk_name_fn, part)
+            output_files += written
+            part += len(written)
+            oversize += 1
+            continue
 
         if current_size + row_bytes > safe_limit and buf_rows:
             out = chunks_dir / base_chunk_name_fn(part)
@@ -641,6 +832,12 @@ def _split_xlsx_safe(
         _write_csv(out, header, buf_rows)
         output_files.append(str(out))
 
+    if oversize:
+        logger.warning(
+            "'%s': %d row(s) larger than the chunk size (%d bytes) were split as plain text over several chunks; "
+            "their text is searchable but they are no longer CSV rows.",
+            Path(file_path).name, oversize, safe_limit,
+        )
     return output_files
 
 
@@ -660,7 +857,7 @@ def _split_jsonl_safe(
         if not buffer:
             return
         out = chunks_dir / base_chunk_name_fn(part)
-        with open(out, "w", encoding="utf-8") as f:
+        with open(out, "w", encoding="utf-8", newline="") as f:     # "\n" only, size as counted
             for line in buffer:
                 f.write(line + "\n")
         output_files.append(str(out))
@@ -690,6 +887,60 @@ def _split_jsonl_safe(
             buffer.append(line)
             current_size += line_bytes
 
+    flush()
+    return output_files
+
+
+def _split_json_array_safe(
+    file_path: str,
+    safe_limit: int,
+    chunks_dir: Path,
+    base_chunk_name_fn,
+) -> List[str]:
+    """
+    Split a JSON file whose top level is an array into chunk files of whole elements.
+    Each chunk file is itself a valid JSON array ("[\n" + elements joined by ",\n" + "\n]\n"), written
+    with "\n" line ends, and its size on disk stays <= safe_limit. An element is never split; one larger
+    than the limit, or a top level that is not an array, raises FileProcessingError.
+    """
+    p = Path(file_path)
+    try:
+        with open(p, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except Exception as exc:
+        raise FileProcessingError(f"Invalid JSON in {file_path}: {exc}") from exc
+    if not isinstance(data, list):
+        raise FileProcessingError(
+            f"JSON file {p.name} is larger than the chunk size ({safe_limit} bytes) and its top level is not an "
+            f"array, so it cannot be split into whole records; convert it to JSONL or raise max_batch_size_mb"
+        )
+    frame = len("[\n".encode("utf-8")) + len("\n]\n".encode("utf-8"))
+    sep = len(",\n".encode("utf-8"))
+    output_files: List[str] = []
+    part, buf, size = 1, [], frame
+
+    def flush():
+        nonlocal part, buf, size
+        if not buf:
+            return
+        out = chunks_dir / base_chunk_name_fn(part)
+        with open(out, "w", encoding="utf-8", newline="") as f:      # "\n" only, size as counted
+            f.write("[\n" + ",\n".join(buf) + "\n]\n")
+        output_files.append(str(out))
+        part += 1
+        buf, size = [], frame
+
+    for i, element in enumerate(data):
+        text = json.dumps(element, ensure_ascii=False)
+        nbytes = len(text.encode("utf-8"))
+        if frame + nbytes > safe_limit:
+            raise FileProcessingError(
+                f"Element {i} of the JSON array in {file_path} exceeds safe limit ({safe_limit} bytes)"
+            )
+        if buf and size + sep + nbytes > safe_limit:
+            flush()
+        size += nbytes + (sep if buf else 0)
+        buf.append(text)
     flush()
     return output_files
 
@@ -888,11 +1139,6 @@ class BatchManager:
         self.max_files    = max_files
         # CHANGED: int() cast so downstream byte-math stays integer arithmetic
         self.max_bytes    = int(max_size_mb * 1024 * 1024)
-        # max_bytes bounds the whole request body. Reserve room for the fields
-        # outside the chunk texts, then for each file's name/meta overhead.
-        self.per_file_reserve = min(_WIRE_PER_FILE_RESERVE, self.max_bytes // 32)
-        self.batch_budget = self.max_bytes - min(_WIRE_BASE_RESERVE, self.max_bytes // 16)
-        self.chunk_budget = self.batch_budget - self.per_file_reserve
         self.enable_ocr   = enable_ocr
         self.file_processor = FileProcessor(
             allowed_extensions,
@@ -901,6 +1147,8 @@ class BatchManager:
             cloud_strategy=cloud_strategy,
             cloud_threshold=cloud_threshold,
         )
+        # source stem -> reason, for files whose extraction failed in the current run (nothing of them is sent)
+        self.extract_failures: Dict[str, str] = {}
         # Streaming-mode knobs
         self.streaming_minibatch_files = max(1, streaming_minibatch_files)
         # CHANGED: was max(1, x) * 1024*1024  — broken for sub-1-MB values
@@ -922,7 +1170,14 @@ class BatchManager:
         Extract *src* and write on-disk chunk files under *chunks_dir*.
 
         Returns a list of (absolute_chunk_path, byte_size) tuples.
-        Skips already-existing, non-empty chunks to avoid redundant OCR.
+        The chunk files on disk always match the current source and chunk size:
+        - images and JSON / small files are copied or OCR'd again only when the
+          source is newer than its chunk (so unchanged images are not re-OCR'd);
+        - text-like files are re-chunked on every run and a chunk file is rewritten
+          when its text differs;
+        - CSV / XLSX / JSONL are split again on every run;
+        - leftover higher-numbered chunk files of this source (from an earlier run
+          that produced more parts, e.g. with a smaller max_batch_size_mb) are deleted.
         Logs and returns [] on any extraction error so one bad file never
         aborts the entire run.
 
@@ -935,7 +1190,7 @@ class BatchManager:
         WARNING — extraction failure with exception type and message
         """
         t_total_start = _time.monotonic()
-        safe_limit = self.chunk_budget
+        safe_limit = self.max_bytes
         ext = src.suffix.lstrip(".").lower()
         file_info: List[Tuple[str, int]] = []
 
@@ -944,21 +1199,6 @@ class BatchManager:
             "[extract] START  '%s'  size=%.1f KB  ext=%s",
             fname, src_bytes / 1024, ext,
         )
-
-        # Chunks cached by an older run (or an older chunker) may exceed the
-        # limit. Purge ALL of this file's chunks so they are regenerated as a
-        # consistent set rather than half-reused.
-        _stale = [
-            c for c in chunks_dir.glob(f"{src.stem}_part*.txt")
-            if _chunk_wire_size(c) > safe_limit
-        ]
-        if _stale:
-            logger.warning(
-                "'%s': %d cached chunk(s) exceed %d bytes — regenerating all chunks.",
-                fname, len(_stale), safe_limit,
-            )
-            for c in chunks_dir.glob(f"{src.stem}_part*.txt"):
-                c.unlink(missing_ok=True)
 
         def _chunk_name(part: int, _fname=fname) -> str:
             return VersionedChunkName.build(_fname, part=part).filename
@@ -989,11 +1229,16 @@ class BatchManager:
 
         def _timed_write(dst: Path, content: str) -> None:
             t0 = _time.monotonic()
-            dst.write_text(content, encoding="utf-8")
+            dst.write_bytes(content.encode("utf-8"))     # no "\r\n" translation: size as counted
             logger.debug(
                 "[extract] write  '%s'  bytes=%d  elapsed=%.3fs",
                 dst.name, dst.stat().st_size, _time.monotonic() - t0,
             )
+
+        def _stale(dst: Path) -> bool:
+            """True if dst is missing, empty, or older than the source file."""
+            return (not dst.exists() or dst.stat().st_size == 0
+                    or src.stat().st_mtime > dst.stat().st_mtime)
 
         newly_written = 0  # track how many chunks we actually wrote (vs cache hits)
 
@@ -1002,17 +1247,28 @@ class BatchManager:
             if ext in {e.lstrip(".") for e in _IMAGE_EXTS}:
                 cname = _chunk_name(1)
                 dst = chunks_dir / cname
-                if not dst.exists() or dst.stat().st_size == 0:
+                if _stale(dst):
                     text = _timed_extract_text()
                     _timed_write(dst, text)
                     newly_written += 1
                 file_info.append((str(dst), dst.stat().st_size))
 
-            # ── JSON: atomic ───────────────────────────────────────────────────
+            # ── JSON: one chunk; a larger top-level array is split by element ──
+            elif ext == "json" and src.stat().st_size > safe_limit:
+                t0 = _time.monotonic()
+                parts = _split_json_array_safe(str(src), safe_limit, chunks_dir, _chunk_name)
+                logger.debug(
+                    "[extract] json_split  '%s'  %d part(s)  elapsed=%.3fs",
+                    fname, len(parts), _time.monotonic() - t0,
+                )
+                newly_written += len(parts)
+                for p in parts:
+                    file_info.append((p, Path(p).stat().st_size))
+
             elif ext == "json":
                 cname = _chunk_name(1)
                 dst = chunks_dir / cname
-                if not dst.exists():
+                if _stale(dst):
                     t0 = _time.monotonic()
                     shutil.copy2(src, dst)
                     logger.debug(
@@ -1066,10 +1322,7 @@ class BatchManager:
                 for i, chunk_text in enumerate(chunks, 1):
                     cname = _chunk_name(i)
                     dst = chunks_dir / cname
-                    if not dst.exists() or dst.stat().st_size == 0:
-                        # write_bytes: no "\n"->"\r\n" translation on Windows, so
-                        # on-disk size == the size the chunker measured.
-                        dst.write_bytes(chunk_text.encode("utf-8"))
+                    if _write_if_changed(dst, chunk_text):
                         newly_written += 1
                     file_info.append((str(dst), dst.stat().st_size))
                 logger.debug(
@@ -1087,8 +1340,7 @@ class BatchManager:
                     for i, chunk_text in enumerate(chunks, 1):
                         cname = _chunk_name(i)
                         dst = chunks_dir / cname
-                        if not dst.exists():
-                            dst.write_text(chunk_text, encoding="utf-8")
+                        if _write_if_changed(dst, chunk_text):
                             newly_written += 1
                         file_info.append((str(dst), dst.stat().st_size))
                     logger.debug(
@@ -1098,7 +1350,7 @@ class BatchManager:
                 else:
                     cname = _chunk_name(1)
                     dst = chunks_dir / cname
-                    if not dst.exists():
+                    if _stale(dst):
                         t0 = _time.monotonic()
                         shutil.copy2(src, dst)
                         logger.debug(
@@ -1108,26 +1360,35 @@ class BatchManager:
                         newly_written += 1
                     file_info.append((str(dst), dst.stat().st_size))
 
-            # Report each chunk at its request-body cost (JSON-encoded size plus
-            # per-file overhead) — this is what batch packing must add up.
-            file_info = [
-                (p, _chunk_wire_size(p) + self.per_file_reserve) for p, _ in file_info
-            ]
+            # Post-chunking check: every chunk file must fit in one request. A text paragraph or record is never
+            # split, so one larger than the chunk size ends up here; the file is not uploaded incomplete.
+            oversize = [(Path(pth).name, size) for pth, size in file_info if size > safe_limit]
+            if oversize:
+                raise FileProcessingError(
+                    f"{len(oversize)} chunk(s) exceed the chunk size of {safe_limit} bytes, e.g. "
+                    + ", ".join(f"{n} ({s} bytes)" for n, s in oversize[:3])
+                    + "; split the source (a paragraph or record larger than the chunk size is never split) "
+                      "or raise max_batch_size_mb"
+                )
 
-            # ── Invariant: no chunk may exceed the limit ──────────────────────
-            if ext == "csv" or ext in _TEXT_LIKE:
-                _oversize = [(Path(p).name, sz) for p, sz in file_info if sz > self.batch_budget]
-                if _oversize:
-                    raise FileProcessingError(
-                        f"Chunker produced chunk(s) over {self.batch_budget} bytes: {_oversize}"
-                    )
+            removed = _remove_extra_parts(chunks_dir, _chunk_name, len(file_info))
+            if removed:
+                logger.info("'%s': removed %d leftover chunk file(s) from an earlier run (now %d part(s))",
+                            fname, removed, len(file_info))
 
         except Exception as exc:
             logger.warning(
                 "Skipping '%s' — extraction failed: %s: %s",
                 fname, type(exc).__name__, exc,
             )
+            self.extract_failures[Path(fname).stem] = f"not uploaded, the file could not be read or split: {exc}"
             return []
+
+        if file_info:
+            try:
+                write_chunk_note(chunks_dir, src, safe_limit, len(file_info))
+            except OSError as exc:
+                logger.warning("Could not write the chunk note for '%s': %s", fname, exc)
 
         elapsed = _time.monotonic() - t_total_start
         total_bytes = sum(s for _, s in file_info)
@@ -1172,6 +1433,7 @@ class BatchManager:
             large corpora with expensive OCR; set to 1 to reproduce the original
             sequential behaviour.
         """
+        self.extract_failures = {}          # reasons of this run only
         chunks_dir = Path(base_path) / "chunks"
         chunks_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1247,7 +1509,7 @@ class BatchManager:
 
         for abs_path, size in file_info:
             name = Path(abs_path).name
-            if size > self.batch_budget:
+            if size > self.max_bytes:
                 logger.warning(
                     "Skipping chunk '%s' (%d bytes) — exceeds max batch size (%d bytes). "
                     "Increase max_batch_size_mb in Config to include this file.",
@@ -1256,7 +1518,7 @@ class BatchManager:
                 continue
             if current_batch and (
                 len(current_batch) >= self.max_files
-                or current_size + size > self.batch_budget
+                or current_size + size > self.max_bytes
             ):
                 batches.append(current_batch)
                 current_batch, current_size = [], 0
@@ -1316,6 +1578,7 @@ class BatchManager:
         extraction_workers:
             Number of parallel extraction threads (default 4).
         """
+        self.extract_failures = {}          # reasons of this run only
         import queue as _queue
 
         chunks_dir = Path(base_path) / "chunks"
@@ -1344,16 +1607,22 @@ class BatchManager:
 
         def _extract_worker(fname: str, src: Path) -> None:
             """Run in a thread pool; push result to queue."""
-            # Fast-path: chunks already on disk
+            # Fast-path: chunks already on disk, made from this exact source with this chunk size
             stem = src.stem
-            existing = sorted(chunks_dir.glob(f"{stem}_part*.txt"), key=lambda p: p.name)
-            # Oversized cached chunks (older run/chunker) are not a valid cache
-            # hit — fall through so _extract_file_to_chunks regenerates them.
-            sized = [(str(p), _chunk_wire_size(p) + self.per_file_reserve) for p in existing]
-            if existing and all(sz <= self.batch_budget for _, sz in sized):
-                chunks = sized
+            # Exact match only: a bare "{stem}_part*" glob would also pick up
+            # the chunks of a different source such as "{stem}_partner".
+            _pat = _re.compile(rf"^{_re.escape(stem)}_part\d+\.txt$")
+            existing = sorted(
+                (p for p in chunks_dir.iterdir() if p.is_file() and _pat.match(p.name)),
+                key=lambda p: p.name,
+            )
+            if existing and chunk_note_matches(chunks_dir, src, self.max_bytes, len(existing)):
+                chunks = [(str(p), p.stat().st_size) for p in existing]
                 logger.debug("cache-hit '%s'  %d chunk(s)", fname, len(chunks))
             else:
+                if existing:
+                    logger.info("'%s': source or chunk size changed since its chunks were made; chunking again",
+                                fname)
                 chunks = self._extract_file_to_chunks(fname, src, chunks_dir)
             result_q.put((fname, chunks))
 
@@ -1374,15 +1643,16 @@ class BatchManager:
             current_size = 0
             for abs_path, size in interleaved:
                 name = Path(abs_path).name
-                if size > self.batch_budget:
+                if size > self.max_bytes:
                     logger.warning(
-                        "Skipping chunk '%s' (%d bytes) — exceeds max batch size (%d bytes).",
+                        "Skipping chunk '%s' (%d bytes) — exceeds max batch size (%d bytes). "
+                        "Increase max_batch_size_mb in Config to include this file.",
                         name, size, self.max_bytes,
                     )
                     continue
                 if current_batch and (
                     len(current_batch) >= self.max_files
-                    or current_size + size > self.batch_budget
+                    or current_size + size > self.max_bytes
                 ):
                     batches.append(current_batch)
                     current_batch, current_size = [], 0
@@ -1511,42 +1781,13 @@ def _utcnow() -> str:
 #  FILENAME SANITIZATION
 # ─────────────────────────────────────────────────────────────────────────────
 
-WINDOWS_RESERVED = {
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-}
+from .names import WINDOWS_RESERVED  # noqa: E402,F401  the node's list (names.py), kept importable from here
 
 
 def clean_filename(fname: str, max_len: int = 255) -> str:
-    """
-    Light sanitization of original filename for storage/display.
-    Keeps it as close to original as possible, just fixes unsafe chars.
-    """
-    name = str(fname).strip()
-
-    if not name:
-        return "unnamed_file"
-
-    # remove illegal filesystem chars
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1F]', '_', name)
-
-    # collapse one or more spaces into a single underscore
-    name = re.sub(r'\s+', '_', name)
-
-    # collapse multiple underscores/spaces
-    name = re.sub(r'_+', '_', name)
-    name = name.strip("._- ")
-
-    if not name:
-        return "unnamed_file"
-
-    # windows reserved names
-    stem = os.path.splitext(name)[0]
-    if stem.upper() in WINDOWS_RESERVED:
-        name = f"_{name}"
-
-    return name[:max_len]
+    """The name a file is stored under: the node's rule (names.py, the node's copy is app/common/sdk_names.py)."""
+    from .names import stored_name
+    return stored_name(fname, max_len)
 
 
 def sanitize_filenames(base_path: str, filenames: List[str]) -> List[str]:
@@ -1640,3 +1881,27 @@ def sanitize_filenames(base_path: str, filenames: List[str]) -> List[str]:
             resolved.append(fname)
 
     return resolved
+
+
+def filter_coverage(res) -> dict | None:
+    """Read how completely a hybrid search (filter=True) covered the data.
+
+    ``res`` is the reply of ``idx.query(...)``. Returns None when the reply carries no filter_stats
+    (no filter, or an older node). Otherwise the four keys of ``docs.filter_stats`` plus:
+      full         True when coverage == "full": every matching chunk was examined
+      total_known  False when ``matches`` is a lower bound such as "25+" (common words, no FROM)
+      at_least     the number of matching chunks as an int, whether or not the total is known
+      warnings     the reply's docs.warnings (they carry the reason in words)
+    coverage is full | partial (TOP or a node limit cut it) | approximate | no_match.
+    """
+    docs = ((res or {}).get("reply") or {}).get("docs") if isinstance(res, dict) else None
+    st = docs.get("filter_stats") if isinstance(docs, dict) else None
+    if not isinstance(st, dict) or "coverage" not in st:
+        return None
+    m = st.get("matches")
+    known = isinstance(m, int) and not isinstance(m, bool)
+    digits = str(m).rstrip("+") if m is not None else ""
+    at_least = m if known else (int(digits) if digits.isdigit() else None)
+    return {**{k: st.get(k) for k in ("mode", "coverage", "matches", "shown")},
+            "full": st.get("coverage") == "full", "total_known": known, "at_least": at_least,
+            "warnings": list(docs.get("warnings") or [])}
