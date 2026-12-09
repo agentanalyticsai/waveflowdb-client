@@ -51,7 +51,7 @@ print(result)
 - The terms are joined with OR. For field conditions or specific files, use [VQL](VQL_DOCUMENTATION.md).
 - `filter=True` uses `flat_filter` by default: it filters first, then ranks matches. `search_type="flat"` also returns semantic-only results that can fail the filter.
 - Plain text with `filter=True` needs `filters`. Full VQL needs `FROM` or `CONTAINS`; `filters` is ignored for VQL. Set both VQL `TOP` and `top_k` as needed: one does not rewrite the other.
-- With `filter=False`, current servers can use VQL `FROM` or `CONTAINS` as restrictions, but older servers may ignore them. Use `flat_filter` for a strict filter.
+- VQL with `FROM` or `CONTAINS` is always sent as a filtered search: with `filter=False`, `index.query` switches to `filter=True` (and `flat_filter`, unless you pass `search_type`) and logs it at INFO, because servers ignore both clauses in a plain semantic search. The raw `get_matching_docs` sends what you pass.
 
 ## Search for words
 
