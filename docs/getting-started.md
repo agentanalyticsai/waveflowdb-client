@@ -1,69 +1,62 @@
-# Getting Started
+# Getting started
 
-This guide walks through the first steps for using the WaveflowDB Python client.
+WaveflowDB stores and searches documents in a namespace, a named collection of documents.
 
-## 1. Install the client
+## 1. Prepare access
+
+Create an API key and a namespace in the [WaveflowDB UI](https://db.agentanalytics.ai/) before using the SDK. `vl.Index(name)` selects a namespace; it does not create one. Python 3.9 or newer is required.
+
+## 2. Install
+
+Install the SDK with pip.
 
 ```bash
-python -m pip install waveflowdb-client
+pip install waveflowdb-client
 ```
 
-Install optional dependencies only when your workload needs them. See [Configuration](configuration.md) and [Document Processing and OCR](document-processing.md).
+Add extras when needed, for example `pip install "waveflowdb-client[extract,sql]"`.
 
-## 2. Prepare WaveflowDB access
+| Extra | Use |
+| --- | --- |
+| `extract` | Read PDF, DOCX, PPTX, XLSX and images, including local OCR (reading text from images). Install the Tesseract program separately for OCR. |
+| `sql` | Run `index.sql`. |
+| `aws`, `gcp`, `azure` | Install the respective cloud provider libraries. |
+| `all` | Install all extras. |
 
-Before running the examples, make sure you have:
+Cloud OCR settings are ignored in version 1.1.0; local extraction is used instead. See [document processing](document-processing.md).
 
-- Access to the [WaveflowDB UI](https://db.agentanalytics.ai/).
-- A valid API key.
-- The email address or user identifier associated with your account.
-- A namespace to use for your documents. Depending on your deployment, namespaces may need to be created in the UI first.
+## 3. Set your API key
 
-Keep API credentials private. Do not commit real credentials to source control.
+Create a `.env` file in your working directory with your key.
 
-## 3. Create a local upload folder
-
-Create an `upload/` directory and place supported files in it. The client uses `vector_lake_path` to locate files when you call `index.add(files=[...])`.
-
-Example layout:
-
-```text
-your-project/
-├── app.py
-└── upload/
-    ├── faq.txt
-    └── policy.txt
+```dotenv
+VECTOR_LAKE_API_KEY=your-api-key
 ```
 
-## 4. Initialize the client and add documents
+`VectorLake()` reads this file automatically. Keep it out of version control. `VectorLake()` also creates an `upload/` and a `logs/` folder where you run your script; add `.env`, `upload/` and `logs/` to your `.gitignore` (see [folders the SDK creates](configuration.md#folders-the-sdk-creates)). See [configuration](configuration.md) for a self-hosted server and other settings.
+
+## 4. Add and search a document
+
+Replace `sdk_examples` with the namespace you created, then run this Python code.
 
 ```python
 from waveflowdb_client import VectorLake
 
-client = VectorLake(
-    api_key="YOUR_API_KEY",
-    user_id="you@example.com",
-    host="https://waveflow-analytics.com",
-    vector_lake_path="./upload",
-)
-
-index = client.Index("support_docs")
-index.add(files=["faq.txt", "policy.txt"])
+vl = VectorLake()
+index = vl.Index("sdk_examples")
+result = index.add(documents=["Refunds are available within 30 days."], ids=["refunds.txt"])
+print(result)
+result = index.query("How long do I have to ask for a refund?", top_k=3)
+print(result)
 ```
 
-Use the host URL configured for your WaveflowDB deployment. 
-
-## 5. Search
-
-```python
-results = index.query("What is the refund policy?", top_k=5)
-print(results)
-```
-
+- Check the upload result for errors and `reply.docs.conflicts`. Use `update` to replace different content under an existing name.
+- Search finds passages by meaning. An empty result can mean no match met the similarity threshold.
+- See [01_quickstart.py](../examples/01_quickstart.py) and [document management](document-management.md) for file uploads.
 
 ## Next steps
 
-- [Configuration](configuration.md)
-- [Document Management](document-management.md)
-- [Search and Retrieval](search-and-retrieval.md)
-- [Troubleshooting](troubleshooting.md)
+- [Search and retrieval](search-and-retrieval.md)
+- [Advanced ingestion](advanced-ingestion.md)
+- [VQL and SQL](vql-and-sql.md)
+- [Troubleshooting](troubleshooting.md) and [API reference](api-reference.md)

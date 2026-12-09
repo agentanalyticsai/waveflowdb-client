@@ -1,7 +1,5 @@
 """
-configure API_KEY & USER_ID
-$env:WAVEFLOWDB_API_KEY = "your-api-key-here"
-$env:WAVEFLOWDB_USER_ID = "your-user-email-here"
+Set VECTOR_LAKE_API_KEY; USER_ID is needed only for dev servers.
 
 run:
     python -m tests.integration.check_key_features
@@ -12,11 +10,14 @@ import os
 from waveflowdb_client import VectorLake
 import atexit
 import shutil
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Configuration
-API_KEY = os.getenv("WAVEFLOWDB_API_KEY", "your-api-key")
-USER_ID = os.getenv("WAVEFLOWDB_USER_ID", "your-email-address")
-HOST = os.getenv("WAVEFLOWDB_HOST", "https://waveflow-analytics.com")
+API_KEY = os.getenv("VECTOR_LAKE_API_KEY")
+USER_ID = os.getenv("USER_ID")
+HOST = os.getenv("VECTOR_LAKE_HOST", "https://waveflow-analytics.com")
 VECTOR_LAKE_PATH = "./tests/upload"
 NAMESPACE = os.getenv("NAMESPACE", "test_namespace")
 
@@ -61,6 +62,12 @@ def check_status(name, operation):
     try:
         response = operation()
         print(json.dumps(response, indent=2, default=str)) #uncomment see the responses
+        if isinstance(response, dict) and response.get("success") is True:
+            print(f"[PASS] {name}: success")
+            return True
+        if isinstance(response, dict) and (response.get("success") is False or response.get("error")):
+            print(f"[FAIL] {name}: {response}")
+            return False
         status_code = (
             response.get("status_code")
             if isinstance(response, dict)
@@ -99,8 +106,8 @@ def main():
         )),
         ("3. Get documents", lambda: index.get()),
         ("4. Index statistics", lambda: index.describe_index_stats()),
-        ("5. List namespaces", lambda: client.list_indexes(namespace=NAMESPACE)),
-        ("6. Delete by ID", lambda: index.delete(ids=["faq_part1","policy_part1"])),
+        ("5. List namespaces", lambda: client.list_indexes()),
+        ("6. Delete whole documents", lambda: index.delete(ids=["faq.txt", "policy.txt"])),
     ]
 
     passed = 0

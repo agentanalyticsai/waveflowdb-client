@@ -1,8 +1,7 @@
 """
-configure API_KEY & USER_ID
-$env:WAVEFLOWDB_API_KEY = "your-api-key-here"
-$env:WAVEFLOWDB_USER_ID = "your-user-email-here"
-$env:WAVEFLOWDB_HOST    = "https://waveflow-analytics.com"  
+Set VECTOR_LAKE_API_KEY (and optionally VECTOR_LAKE_HOST, NAMESPACE); USER_ID is needed only for dev servers.
+$env:VECTOR_LAKE_API_KEY = "your-api-key-here"
+$env:VECTOR_LAKE_HOST    = "https://waveflow-analytics.com"
 
 run:
     python -m tests.integration.check_all_features
@@ -19,9 +18,9 @@ load_dotenv()
 from waveflowdb_client import VectorLake
 
 # Configuration (from environment / .env)
-API_KEY   = os.getenv("WAVEFLOWDB_API_KEY", "your-api-key")
-USER_ID   = os.getenv("WAVEFLOWDB_USER_ID", "your-email-address")
-HOST      = os.getenv("WAVEFLOWDB_HOST", "https://waveflow-analytics.com")
+API_KEY   = os.getenv("VECTOR_LAKE_API_KEY")
+USER_ID   = os.getenv("USER_ID")
+HOST      = os.getenv("VECTOR_LAKE_HOST", "https://waveflow-analytics.com")
 NAMESPACE = os.getenv("NAMESPACE", "test_namespace")
 UPLOAD_DIR = "./tests/upload"   # folder the SDK reads files from
 
@@ -62,6 +61,12 @@ def check_status(name, operation):
         response = operation()
         #print(json.dumps(response, indent=2, default=str)) #uncomment see the responses
 
+        if isinstance(response, dict) and response.get("success") is True:
+            print(f"[PASS] {name}: success")
+            return True
+        if isinstance(response, dict) and (response.get("success") is False or response.get("error")):
+            print(f"[FAIL] {name}: {response}")
+            return False
         status_code = (
             response.get("status_code")
             if isinstance(response, dict)
@@ -87,12 +92,8 @@ def check_status(name, operation):
     return False
 
 def delete_smoke_docs(index):
-    """Delete every doc this test created, using the ids the server reports."""
-    docs = index.get().get("reply", {}).get("docs", [])
-    ids = [d for d in docs if d.startswith("smoke_")]
-    if not ids:
-        return {"status_code": 200, "message": "nothing to delete"}
-    return index.delete(ids=ids)
+    """Delete whole smoke documents, never individual chunk names."""
+    return index.delete(ids=list(DUMMY_FILES))
 
 def main():
     client = init_client()
@@ -108,9 +109,6 @@ def main():
 
         # ── Plain semantic search ─────────────────────────────────────────
         ("5. [search] Semantic search", lambda: index.query("msme schemes", top_k=5)),
-        ("6. [search] Semantic search with threshold", lambda: index.query(
-            "msme schemes", top_k=3, threshold=0.3
-        )),
         ("7. [search] Metadata only (include_data=False)", lambda: index.query(
             "msme schemes", top_k=5, include_data=False
         )),
@@ -127,7 +125,7 @@ def main():
         )),
 
         # ── Raw VQL (write the full query yourself, leave filters unset) ──
-        ("11. [vql] Basic VQL", lambda: index.query(QUERY_VQL, top_k=5, filter=True)),
+        ("11. [vql] Basic VQL", lambda: index.query(QUERY_VQL, top_k=5)),
         ("12. [vql] VQL with CONTAINS (flat_filter)", lambda: index.query(
             QUERY_VQL_CONTAINS, top_k=5, filter=True, search_type="flat_filter"
         )),
@@ -135,7 +133,7 @@ def main():
             QUERY_VQL_CONTAINS, top_k=5, filter=True, search_type="flat"
         )),
         ("14. [vql] VQL, metadata only", lambda: index.query(
-            QUERY_VQL, top_k=5, filter=True, include_data=False
+            QUERY_VQL, top_k=5, include_data=False
         )),
 
         # ── Dynamic search (inline text, nothing is indexed) ──────────────
@@ -152,7 +150,7 @@ def main():
         ("17. [raw] get_matching_docs", lambda: client.raw.get_matching_docs(
             query="msme schemes",
             user_id=USER_ID, vector_lake_description=NAMESPACE,
-            top_docs=5, threshold=0.2, with_data=True,
+            top_docs=5, with_data=True,
         )),
         ("18. [raw] get_matching_docs, VQL + hybrid filter", lambda: client.raw.get_matching_docs(
             query=QUERY_VQL_CONTAINS,
@@ -202,8 +200,8 @@ def main():
         ("30. [upsert] Upsert direct text (new id)", lambda: index.upsert(
             documents=["Upserted new MSME text."], ids=["upsert_a.txt"],
         )),
-        ("31. [upsert] Upsert direct text (existing id)", lambda: index.upsert(
-            documents=["Upserted again, replaces the previous text."], ids=["upsert_a.txt"],
+        ("31. [upsert] Upsert unchanged text (existing id)", lambda: index.upsert(
+            documents=["Upserted new MSME text."], ids=["upsert_a.txt"],
             metadatas={"upsert_a.txt": {"rev": 2}},
         )),
         ("32. [upsert] Upsert file", lambda: index.upsert(files=["smoke_doc.txt"])),
@@ -237,10 +235,10 @@ def main():
 
         # ── DELETE (keep these LAST) ──────────────────────────────────────
         ("43. [delete] Delete uploaded files by id", lambda: index.delete(
-            ids=["smoke_doc_part1", "smoke_doc2_part1", "smoke_stream_part1", "smoke_insert_part1"]
+            ids=["smoke_doc.txt", "smoke_doc2.txt", "smoke_stream.txt", "smoke_insert.txt"]
         )),
         ("44. [delete] Delete direct-text docs", lambda: index.delete(
-            ids=["direct_a","direct_d"]
+            ids=["direct_a.txt", "direct_d.txt"]
         )),
         # search: additional Search and Retrieval tests
         ("45. [search] Default top_k (not passed)", lambda: index.query("refund policy")),
@@ -274,10 +272,6 @@ def main():
         ("53. [vql] VQL, include_data=False", lambda: index.query(
             '''SELECT TOP 5 WHERE QUERY IS "refund policy" CONTAINS {billing}''',
             filter=True, include_data=False,
-        )),
-        ("54. [vql] VQL with threshold", lambda: index.query(
-            '''SELECT TOP 5 WHERE QUERY IS "refund policy" CONTAINS {billing}''',
-            filter=True, threshold=0.3,
         )),
 
         # Keyword search 

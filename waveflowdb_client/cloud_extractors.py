@@ -807,7 +807,7 @@ class HybridExtractor:
     """
     Local-first, cloud-fallback strategy.
 
-    1. Attempt local extraction (PyMuPDF + Tesseract) — free, fast, private.
+    1. Attempt local extraction (pypdfium2 + Tesseract) — free, fast, private.
     2. If the result is below quality_threshold characters, switch to cloud OCR.
     3. Return ExtractedContent whose image-origin markers identify the actual
        engine that produced each region.

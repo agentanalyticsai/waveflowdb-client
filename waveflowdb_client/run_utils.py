@@ -40,7 +40,8 @@ noise out of a raw {"reply": {"content": [...]}} response, leaving clean
 {filename: [chunk, ...]} data — used by run_index.py (query/"ringi" results)
 and run_index_lookup.py ("sa" results) to format output before printing/saving.
 """
-from __future__ import annotations 
+
+from __future__ import annotations
 
 import hashlib
 import json
@@ -58,7 +59,7 @@ load_dotenv()
 
 from .config import Config
 from .client import VectorLakeClient
-from .utils import clean_filename, sanitize_filenames, WINDOWS_RESERVED  # WINDOWS_RESERVED only if used elsewhere in this file
+from .utils import clean_filename, sanitize_filenames, WINDOWS_RESERVED  # noqa: F401  (the node's list, names.py)
 
 # ── Credentials (from .env / environment) ────────────────────────────────────
 API_KEY          = os.getenv("VECTOR_LAKE_API_KEY")
@@ -88,11 +89,6 @@ logger = logging.getLogger("run_utils")
 
 _FAILED_FILES_LOG = Path(LOG_DIR) / "failed_files.jsonl"
 _PART_RE          = _re.compile(r'_part\d+$', _re.IGNORECASE)
-WINDOWS_RESERVED = {
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-}
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  CORE UTILITIES
@@ -120,6 +116,15 @@ def _client() -> VectorLakeClient:
         # it via VECTOR_LAKE_PORT / auto-detection, same as VectorLake/Index.
         # Domain hosts (nginx-routed) stay portless; IP hosts auto-default
         # to 8030 with a warning. Set VECTOR_LAKE_PORT explicitly to override.
+        # Raised from the default of 2: individual add_docs calls in this
+        # workload have been observed taking anywhere from ~9s to ~240s+
+        # (see server-side timing logs), and the server's single upload
+        # concurrency slot means a busy slot can legitimately take that
+        # long to free up. 2 retries (~3s of fallback backoff, or a bit
+        # more with Retry-After honored) gives nowhere near enough margin
+        # against that variance and causes batches to be marked FAILED
+        # while the server was simply still working, not actually broken.
+        max_retries=8,
     )
     return VectorLakeClient(cfg)
 
@@ -203,15 +208,17 @@ def _purge_chunks_for_files(base_path: str, files: Optional[List[str]] = None) -
     if not chunks_dir.exists():
         return
 
-    patterns = (
-        [f"{Path(f).stem}_part*.txt" for f in files]
-        if files else ["*_part*.txt"]
-    )
+    if files:
+        # Exact "{stem}_part<digits>.txt" — a "{stem}_part*" glob would also
+        # delete the chunks of a different source such as "{stem}_partner".
+        pats = [_re.compile(rf"^{_re.escape(Path(f).stem)}_part\d+\.txt$") for f in files]
+        victims = [c for c in chunks_dir.iterdir() if c.is_file() and any(p.match(c.name) for p in pats)]
+    else:
+        victims = list(chunks_dir.glob("*_part*.txt"))
     total = 0
-    for pat in patterns:
-        for chunk in chunks_dir.glob(pat):
-            chunk.unlink(missing_ok=True)
-            total += 1
+    for chunk in victims:
+        chunk.unlink(missing_ok=True)
+        total += 1
 
     if total:
         scope = f"{len(files)} file(s)" if files else "all files"
@@ -257,10 +264,12 @@ def _invalidate_changed_files(base_path: str, files: Optional[List[str]] = None)
             continue
 
         # Content changed or first index: purge old chunks then write sidecar
-        purged = sum(
-            1 for c in chunks_dir.glob(f"{src.stem}_part*.txt")
-            if not c.unlink(missing_ok=True) or True   # unlink returns None
-        )
+        _pat   = _re.compile(rf"^{_re.escape(src.stem)}_part\d+\.txt$")
+        purged = 0
+        for c in chunks_dir.iterdir():
+            if c.is_file() and _pat.match(c.name):
+                c.unlink(missing_ok=True)
+                purged += 1
         sidecar.write_text(current)
         if purged:
             logger.info("MD5 changed for '%s' — purged %d chunk(s)", fname, purged)
@@ -355,6 +364,55 @@ def _update_checkpoint_after_streaming(
     operation: str, mode: str, completed_stems: set
 ) -> None:
     _save_checkpoint(operation, mode, completed_stems=sorted(completed_stems))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  UNKNOWN-OUTCOME GUARD  (insert_docs is not idempotent)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _record_unknown_outcome(operation: str, mode: str, info: dict) -> None:
+    """Persist 'this batch may or may not have landed' so resume can't re-send it."""
+    _save_checkpoint(operation, mode, unknown_outcome=info)
+    logger.error(
+        "Recorded UNKNOWN outcome for %s (batch #%s, sources=%s, probe=%s). "
+        "Resume is blocked until you verify and call run_clear_unknown_outcome().",
+        operation, info.get("batch_number"), info.get("sources"), info.get("probe"),
+    )
+
+
+def _blocked_by_unknown_outcome(operation: str, stems: Optional[List[str]] = None) -> Optional[dict]:
+    """
+    Return an error response if a previous run of *operation* ended with an
+    unknown outcome.  With *stems* (direct mode) it only blocks when one of
+    them is among the affected sources; without it (path mode) it always blocks.
+    """
+    info = _load_checkpoint(operation).get("unknown_outcome")
+    if not info:
+        return None
+    if stems is not None and info.get("sources") and not (set(stems) & set(info["sources"])):
+        return None
+    return {
+        "success": False,
+        "error":   "UnknownOutcomeError",
+        "message": (
+            f"A previous {operation} run ended with an unknown outcome for "
+            f"{info.get('sources')} (probe={info.get('probe')}). Re-sending could "
+            f"duplicate content. Verify those files with run_docs_info(), delete "
+            f"them with run_delete() if they are partial/duplicated, then call "
+            f"run_clear_unknown_outcome({operation!r}) and re-run."
+        ),
+        "unknown_outcome": info,
+    }
+
+
+def run_clear_unknown_outcome(operation: str = "insert_docs") -> dict:
+    """Acknowledge an unknown-outcome halt after manually verifying the index."""
+    data = _load_checkpoint(operation)
+    data.pop("unknown_outcome", None)
+    cp = _checkpoint_path(operation)
+    cp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    logger.info("Cleared unknown-outcome flag for %s", operation)
+    return {"success": True, "message": f"unknown-outcome flag cleared for {operation}"}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -495,6 +553,7 @@ def _run_streaming_with_recovery(
         on_batch_success=_on_batch_success,
         max_concurrent_batches=max_concurrent_batches,
         batch_delay=batch_delay,
+        resume=resume,        # staged uploads: reuse upload_id, ask the server what it holds, send only the rest
     )
 
     for batch in result.get("batches", []):
@@ -511,7 +570,9 @@ def _run_streaming_with_recovery(
                 batch_num=batch.get("batch_number"),
             )
 
-    if result.get("failed_batches", 0) == 0:
+    if result.get("halted_on_unknown_outcome"):
+        _record_unknown_outcome(sdk_operation, mode, result["halted_on_unknown_outcome"])
+    elif not result.get("error") and result.get("failed_batches", 0) == 0:
         _clear_checkpoint(sdk_operation)
     return result
 
@@ -554,6 +615,7 @@ def _run_upload(
 
     # ── Direct mode ───────────────────────────────────────────────────────────
     if files_name is not None and files_data is not None:
+        # (no unknown-outcome guard: insert is retry-safe now - the server pins the offset per upload_id)
         direct_map = {
             "add_docs":     client.add_documents,
             "refresh_docs": client.refresh_documents,
@@ -572,13 +634,27 @@ def _run_upload(
                 result.get("error", "APIError"),
                 result.get("message", str(result)),
             )
+        if sdk_op == "insert_docs" and result.get("outcome_unknown"):
+            _record_unknown_outcome(sdk_op, "direct", {
+                "batch_number": 1, "files": files_name,
+                "sources": result.get("affected_files"), "probe": result.get("probe"),
+            })
         _print_result(f"{label} (direct)", result)
         return result
 
+    # ── Path mode: refuse to blindly resume past an unknown insert outcome ────
+    # (no unknown-outcome guard for insert_docs any more - see above)
+
     # ── Path mode: stale-chunk management ────────────────────────────────────
     # refresh and insert must ALWAYS send current content — purge everything.
+    # With resume the chunks must stay identical to the ones already staged on the server, so
+    # only files whose content really changed are re-extracted (the client then sees a different
+    # hash and restarts just that document).  Without resume: purge everything, as before.
     if sdk_op in ("refresh_docs", "insert_docs"):
-        _purge_chunks_for_files(base_path)
+        if resume:
+            _invalidate_changed_files(base_path)
+        else:
+            _purge_chunks_for_files(base_path)
 
     # add only re-extracts files whose MD5 has changed since last index.
     elif sdk_op == "add_docs":
@@ -593,7 +669,9 @@ def _run_upload(
                 batch_delay=batch_delay,
             )
         else:
-            start = _resolve_start_batch(sdk_op, mode, resume, start_from_batch)
+            # Batches are NOT skipped by number any more: a document can span batches and "last ok batch"
+            # is not "document complete".  resume=True makes the client skip what the server already holds.
+            start = start_from_batch
             path_map = {
                 "add_docs":     client.add_documents,
                 "refresh_docs": client.refresh_documents,
@@ -606,9 +684,13 @@ def _run_upload(
                 end_batch=end_batch,
                 processing_mode="sequential",
                 files_meta=files_meta,
+                resume=resume,
             )
             _audit_result_for_failures(sdk_op, result)
-            _update_checkpoint_after_sequential(sdk_op, mode, result)
+            if result.get("halted_on_unknown_outcome"):
+                _record_unknown_outcome(sdk_op, mode, result["halted_on_unknown_outcome"])
+            else:
+                _update_checkpoint_after_sequential(sdk_op, mode, result)
 
         _print_result(f"{label} [{mode}]", result)
         return result
@@ -776,9 +858,8 @@ def run_delete(
 def run_query(
     query: str,
     *,
-    search_type: Optional[str] = "flat_filter",
+    search_type: Optional[str] = None,
     top_docs: int = 10,
-    threshold: float = 0.2,
     with_data: bool = False,
     dynamic_files_name: Optional[List[str]] = None,
     dynamic_files_data: Optional[List[str]] = None,
@@ -787,15 +868,18 @@ def run_query(
     Semantic / VQL search across the indexed namespace.
 
     search_type:
-      "flat"        — semantic + hybrid filter across full corpus; max recall.
-                      hybrid_filter is set automatically.
-      "flat_filter" — hybrid filter runs first as a hard gate, then semantic
-                      ranking over the filtered set; higher precision.
-                      hybrid_filter is set automatically.
+      "flat"        — the contains {...} keyword filter and a semantic search over
+                      the whole namespace run side by side and are merged:
+                      in both first, then filter matches only, then semantic only.
+      "flat_filter" — the keyword filter selects the documents; semantic search
+                      runs only on those and ranks them.
       None          — pure semantic search, no hybrid filter.
+    With "flat" / "flat_filter" hybrid_filter is set automatically and query must
+    be VQL (select top k where query is "..." contains {...}); plain text is rejected
+    with a ValidationError before anything is sent.
 
-    Supply dynamic_files_name + dynamic_files_data to search over inline
-    temporary files without pre-indexing them.
+    dynamic_files_name + dynamic_files_data send inline documents; the node does not
+    implement inline search yet and answers from the stored documents (a warning is logged).
     """
     client  = _client()
     dynamic = dynamic_files_name is not None and dynamic_files_data is not None
@@ -808,7 +892,6 @@ def run_query(
         hybrid_filter=search_type is not None,
         search_type=search_type,
         top_docs=top_docs,
-        threshold=threshold,
         with_data=with_data,
     )
     if dynamic:

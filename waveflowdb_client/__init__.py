@@ -1,13 +1,15 @@
 """
-waveflowdb_client — VectorLake Python SDK v1.0.7
+waveflowdb_client — Python SDK for WaveflowDB.
 """
-from __future__ import annotations 
 
-__version__ = "1.0.7"
+from __future__ import annotations
+
+__version__ = "1.1.0"  # keep in sync with pyproject.toml (checked by tests/test_import.py)
 
 from .client import VectorLakeClient
 from .config import Config
 from .index import VectorLake, Index
+from .utils import filter_coverage
 from .exceptions import (
     VectorLakeError,
     ConfigError,
@@ -18,6 +20,8 @@ from .exceptions import (
     APIError,
     ThrottleError,
     DocumentNotFoundError,
+    ScanTooLargeError,
+    UploadCancelled,
 )
 from .models import (
     DocumentInfo,
@@ -27,7 +31,7 @@ from .models import (
     VersionedChunkName,
 )
 
-# ── Local image-tracking helpers (require pymupdf + pytesseract) ──────────────
+# ── Local image-tracking helpers (require pypdfium2 + pytesseract) ──────────────
 try:
     from .extractors import (
         strip_image_markers,
@@ -64,8 +68,10 @@ except ImportError:
 
 __all__ = [
     # Core
+    "filter_coverage",
     "VectorLakeClient",
     "Config",
+    # Idiomatic façade (Pinecone/Chroma-style)
     "VectorLake",
     "Index",
     # Exceptions
@@ -78,6 +84,8 @@ __all__ = [
     "APIError",
     "ThrottleError",
     "DocumentNotFoundError",
+    "ScanTooLargeError",
+    "UploadCancelled",
     # Models
     "DocumentInfo",
     "MatchingDocsResponse",
@@ -105,3 +113,6 @@ __all__ = [
     "HybridExtractor",
     "CloudOCRFactory",
 ]
+
+# Optional helpers above may be missing; keep `from waveflowdb_client import *` working without them.
+__all__ = [name for name in __all__ if name in globals()]

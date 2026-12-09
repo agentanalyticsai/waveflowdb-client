@@ -1,46 +1,66 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "waveflowdb_client" 
-version = "1.0.7"
-description = "VectorLake SDK — Deterministic backend engine powering agent workflows"
+name = "waveflowdb-client"
+# Static on purpose: .github/workflows/release.yml checks the git tag against it.
+# Keep in sync with waveflowdb_client/__init__.py (tests/test_import.py checks this).
+version = "1.1.0"
+description = "Python SDK for WaveflowDB: document ingestion, semantic and hybrid search, VQL and exact SQL analytics"
 readme = "README.md"
-requires-python = ">=3.8"
-license = {file = "LICENSE"}
-
-authors = [
-  { name = "agentanalytics.ai", email = "nitin@agentanalytics.ai" }
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "agentanalytics.ai", email = "nitin@agentanalytics.ai" }]
+keywords = ["vector database", "semantic search", "hybrid search", "VQL", "vector query language", "RAG", "waveflowdb", "agentanalytics"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Text Processing :: Indexing",
+    "Typing :: Typed",
 ]
-
-keywords = ["vector db", "VECTOR QUERY LANGUAGE", "waveflowdb", "agentanalytics", "VQL"]
-
 dependencies = [
     "requests",
-    "numpy",
     "tqdm",
     "python-dotenv",
+    "pypdfium2",
+    "PyPDF2",
+    "python-docx",
+    "python-pptx",
+    "openpyxl",
+    "pillow",
+    "pytesseract",
+    "duckdb",
+    "sqlglot"
 ]
 
 [project.optional-dependencies]
-documents = [
-    "PyPDF2",
-    "python-docx",
-    "pdfspine",
-    "pytesseract",
-    "openpyxl",
-]
+aws = ["boto3"]
+gcp = ["google-cloud-vision"]
+azure = ["azure-ai-documentintelligence"]
 
-cloud-ocr = [
-    "boto3",
-    "google-cloud-vision",
-    "azure-ai-documentintelligence",
-]
+# Deprecated aliases for the 1.0.x extra names, so existing requirements files keep installing the same packages.
+documents = ["waveflowdb-client[extract]"]
+cloud-ocr = ["waveflowdb-client[aws,gcp,azure]"]
 
 [project.urls]
 Homepage = "https://agentanalytics.ai"
-Documentation = "https://www.agentanalytics.ai/docs/waveflow-db"
+Documentation = "https://github.com/agentanalyticsai/waveflowdb-client/tree/main/docs"
+"Platform docs" = "https://www.agentanalytics.ai/docs/waveflow-db"
+Repository = "https://github.com/agentanalyticsai/waveflowdb-client"
 
 [tool.setuptools.packages.find]
 include = ["waveflowdb_client*"]
+
+[tool.setuptools.package-data]
+waveflowdb_client = ["py.typed"]

@@ -1,7 +1,6 @@
 """
-configure API_KEY & USER_ID
-$env:WAVEFLOWDB_API_KEY = "your-api-key-here"
-$env:WAVEFLOWDB_USER_ID = "your-user-email-here"
+Set VECTOR_LAKE_API_KEY (and optionally VECTOR_LAKE_HOST, NAMESPACE); USER_ID is needed only for dev servers.
+$env:VECTOR_LAKE_API_KEY = "your-api-key-here"
 
 run:
     python -m tests.integration.check_data_ingestion
@@ -12,11 +11,14 @@ import os
 from waveflowdb_client import VectorLake
 import atexit
 import shutil
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Configuration
-API_KEY = os.getenv("WAVEFLOWDB_API_KEY", "your-api-key")
-USER_ID = os.getenv("WAVEFLOWDB_USER_ID", "your-email-address")
-HOST = os.getenv("WAVEFLOWDB_HOST", "https://waveflow-analytics.com")
+API_KEY = os.getenv("VECTOR_LAKE_API_KEY")
+USER_ID = os.getenv("USER_ID")
+HOST = os.getenv("VECTOR_LAKE_HOST", "https://waveflow-analytics.com")
 VECTOR_LAKE_PATH = "./tests/upload"
 NAMESPACE = os.getenv("NAMESPACE", "test_namespace")
 
@@ -64,6 +66,12 @@ def check_status(name, operation):
     try:
         response = operation()
         print(json.dumps(response, indent=2, default=str))  # comment out to hide responses
+        if isinstance(response, dict) and response.get("success") is True:
+            print(f"[PASS] {name}: success")
+            return True
+        if isinstance(response, dict) and (response.get("success") is False or response.get("error")):
+            print(f"[FAIL] {name}: {response}")
+            return False
         status_code = (
             response.get("status_code")
             if isinstance(response, dict)
@@ -89,12 +97,8 @@ def check_status(name, operation):
     return False
 
 def delete_smoke_docs(index):
-    """Delete every doc this test created, using the ids the server reports."""
-    docs = index.get().get("reply", {}).get("docs", [])
-    ids = [d for d in docs if d.startswith("smoke_")]
-    if not ids:
-        return {"status_code": 200, "message": "nothing to delete"}
-    return index.delete(ids=ids)
+    """Delete whole documents, not their chunk names."""
+    return index.delete(ids=[DOC, NEW_DOC])
 
 def main():
     os.makedirs(VECTOR_LAKE_PATH, exist_ok=True)
@@ -109,8 +113,8 @@ def main():
         ("Upload a document", lambda: with_file(
             DOC, V1, lambda: index.add(files=[DOC]))),
         ("Upload same document again (unchanged)", lambda: index.add(files=[DOC])),
-        ("Upload same document again, content updated", lambda: with_file(
-            DOC, V2, lambda: index.add(files=[DOC]))),
+        ("Update document after changing content", lambda: with_file(
+            DOC, V2, lambda: index.update(files=[DOC]))),
         ("Update document, same file name, same content", lambda: index.update(files=[DOC])),
         ("Update document, same file name, content modified", lambda: with_file(
             DOC, V3, lambda: index.update(files=[DOC]))),
