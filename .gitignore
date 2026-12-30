@@ -5,7 +5,13 @@ __pycache__/
 # Virtual environments
 venv/
 .venv/
+
+# Secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
 
 # Build and packaging output
 dist/
@@ -17,3 +23,17 @@ build/
 # Folders the SDK creates where scripts run (source files, split parts, checkpoints, logs)
 upload/
 logs/
+
+# Editor and system files (.vscode can run commands when a folder is opened)
+.vscode/
+.cursor/
+.idea/
+.devcontainer/
+.DS_Store
+Thumbs.db
+
+# Other generated files
+node_modules/
+*.log
+.pytest_cache/
+.ruff_cache/
