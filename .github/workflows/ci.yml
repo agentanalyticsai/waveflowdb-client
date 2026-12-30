@@ -2,15 +2,36 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   push:
-    branches: [main]
+    branches: [main, dev]
 
 permissions:
   contents: read
 
 jobs:
+  repo-guard:
+    # Reads files only. Runs first, so no code from a pull request runs until this passes.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check for unwanted files and malware patterns
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Use the target branch's copy of the guard, so a pull request can't weaken its own check.
+          guard="$RUNNER_TEMP/repo_guard.py"
+          if [ -z "$BASE_SHA" ] || ! git show "$BASE_SHA:scripts/repo_guard.py" > "$guard" 2>/dev/null; then
+            cp scripts/repo_guard.py "$guard"
+          fi
+          python3 -I "$guard" ${BASE_SHA:+--base "$BASE_SHA"}
+
   test:
+    needs: repo-guard
     # Python 3.9 is not available on the newest Ubuntu image; pin the runner
     # while 3.9 remains in the supported test matrix.
     runs-on: ubuntu-24.04
@@ -19,11 +40,11 @@ jobs:
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -33,9 +54,23 @@ jobs:
           pip install -e .
 
       - name: Tests
-        run: pytest tests/ || [ $? -eq 5 ]   # exit code 5 = no tests collected
+        run: pytest tests/
 
       - name: Build and check metadata
         run: |
           python -m build
           twine check --strict dist/*
+
+  all-checks:
+    # The one check to require in the branch ruleset. Passes only if every job above passed.
+    if: always()
+    needs: [repo-guard, test]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Confirm every job passed
+        env:
+          GUARD: ${{ needs.repo-guard.result }}
+          TESTS: ${{ needs.test.result }}
+        run: |
+          echo "repo-guard: $GUARD, test: $TESTS"
+          [ "$GUARD" = success ] && [ "$TESTS" = success ]
