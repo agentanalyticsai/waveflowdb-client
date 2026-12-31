@@ -2,9 +2,6 @@
 
 The SDK extracts text and splits files before uploading them. See the [upload example](../examples/02_upload_files.py).
 
-```bash
-pip install "waveflowdb-client[extract]"
-```
 
 The SDK writes parts to `upload/chunks/` by default. The server then splits them into searchable chunks. Check `failed_documents` and `incomplete_documents` in the upload result; see [document management](document-management.md).
 
