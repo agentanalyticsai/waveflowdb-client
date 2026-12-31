@@ -69,3 +69,51 @@ def test_image_ocr_text_is_uploaded_once(monkeypatch, tmp_path):
     result = extractors.ImageFileExtractor(enable_ocr=True).extract(Path(tmp_path / "scan.png"))
     assert result.full_text.count("INVOICE 42") == 1
     assert extractors.list_image_regions(result.full_text)[0]["source"] == "scan.png"
+
+
+# ── Index.query: VQL FROM / CONTAINS with filter=False is sent as a filtered search ──
+
+import logging
+
+import pytest
+
+from waveflowdb_client.index import Index
+
+
+def _query_sent(tmp_path, monkeypatch, text, **kw):
+    client = _client(tmp_path)
+    sent = []
+    monkeypatch.setattr(client, "get_matching_docs", lambda **k: sent.append(k) or {"message": "ok"})
+    Index(client, "ns").query(text, **kw)
+    return sent[0]
+
+
+@pytest.mark.parametrize("text", [
+    'SELECT TOP 5 FROM girlshostel_part1 WHERE QUERY IS "attendance"',
+    'SELECT TOP 5 WHERE QUERY IS "attendance" CONTAINS {biometric}',
+    'SELECT TOP 5 FROM girlshostel_part1 WHERE QUERY IS "attendance" CONTAINS {biometric}',
+])
+def test_query_from_or_contains_switches_to_filtered_search(tmp_path, monkeypatch, caplog, text):
+    with caplog.at_level(logging.INFO, logger="waveflowdb_client.index"):
+        sent = _query_sent(tmp_path, monkeypatch, text, top_k=5)
+    assert sent["hybrid_filter"] is True
+    assert sent["search_type"] == "flat_filter"
+    assert sent["query"] == text                                           # the VQL itself is sent unchanged
+    assert any("filter=True" in r.getMessage() for r in caplog.records)
+
+
+def test_query_from_keeps_callers_search_type(tmp_path, monkeypatch):
+    sent = _query_sent(tmp_path, monkeypatch, 'SELECT TOP 5 FROM girlshostel_part1 WHERE QUERY IS "attendance"',
+                       search_type="flat")
+    assert sent["hybrid_filter"] is True and sent["search_type"] == "flat"
+
+
+@pytest.mark.parametrize("text", [
+    'SELECT TOP 5 WHERE QUERY IS "attendance"',                            # VQL with neither clause
+    "When do I record biometric attendance?",                              # a plain question
+])
+def test_query_without_from_or_contains_is_unchanged(tmp_path, monkeypatch, caplog, text):
+    with caplog.at_level(logging.INFO, logger="waveflowdb_client.index"):
+        sent = _query_sent(tmp_path, monkeypatch, text)
+    assert sent["hybrid_filter"] is False and sent["search_type"] is None
+    assert not any("filter=True" in r.getMessage() for r in caplog.records)

@@ -336,7 +336,10 @@ class Index:
         ------------
         - ``filter=False`` (default) — semantic search: documents ranked by
           meaning across the namespace; documents below the node's
-          similarity cut-off are left out.
+          similarity cut-off are left out. VQL with a ``from`` or
+          ``contains`` clause is sent as ``filter=True`` instead (with
+          *search_type*, ``flat_filter`` by default), because the node
+          ignores both clauses without it; an INFO line is logged.
         - ``filter=True, search_type="flat_filter"`` (the default when
           ``filter=True``) — the ``contains {...}`` keyword filter selects
           the documents first, then semantic search runs only on those and
@@ -403,11 +406,21 @@ class Index:
             # the position, before any request. Anything else ("select the cheapest plan") is a question.
             from .exceptions import ValidationError as _VE
             try:
-                _vq.validate(query_text, "hybrid" if filter else "search")
+                parsed = _vq.validate(query_text, "hybrid" if filter else "search")
                 looks_like_vql = True
             except _vq.VQLSyntaxError as e:
                 if _VQL_INTENT.match(query_text):
                     raise _VE(f"invalid VQL: {e.pretty}") from None
+            if looks_like_vql and not filter and (parsed.files or parsed.where):
+                # Without hybrid_filter the node ignores FROM and CONTAINS and searches every file, so a
+                # query naming files or terms would silently return others. Send it as a filtered search.
+                logger.info(
+                    "VQL has %s with filter=False; sending it with filter=True (search_type=%s) so the "
+                    "node applies it. Pass filter=True to make this explicit.",
+                    " and ".join(c for c, on in (("FROM", parsed.files), ("CONTAINS", parsed.where)) if on),
+                    search_type or "flat_filter",
+                )
+                filter = True
 
         if looks_like_vql and filters:
             logger.warning(
